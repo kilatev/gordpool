@@ -163,6 +163,24 @@ def open_period(page, serial):
             re.compile(r"^\d{2}:\d{2}$"))
 
 
+def read_periods(cdp_url, serial, login=False, pass_vault="cli",
+                 pass_item="solaxcloud.com ", pass_login_field="email",
+                 settings_password="0000"):
+    """Read the saved charge/discharge windows without changing them."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
+        page = open_user_settings(browser, serial, login, pass_vault,
+                                  pass_item, pass_login_field, settings_password)
+        return {
+            "charge": (field(page, START).get_by_role("textbox").input_value(),
+                       field(page, END).get_by_role("textbox").input_value()),
+            "discharge": (field(page, DISC_START).get_by_role("textbox").input_value(),
+                          field(page, DISC_END).get_by_role("textbox").input_value()),
+        }
+
+
 def set_time(page, label, value):
     from playwright.sync_api import expect
     row = field(page, label)

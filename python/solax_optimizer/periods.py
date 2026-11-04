@@ -46,8 +46,8 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
     parents = []
     for price in prices:
         hours = (price.end - price.start).total_seconds() / 3600
-        up = min(hi - lo, floor(charge_power * hours / step + 1e-9))
-        down = min(hi - lo, floor(battery.max_discharge_kw * hours / step + 1e-9))
+        up = min(100, floor(charge_power * hours / step + 1e-9))
+        down = min(100, floor(battery.max_discharge_kw * hours / step + 1e-9))
         current, previous = {}, {}
         groups = {1: defaultdict(list), -1: defaultdict(list)}
         coefficients = {1: step * price.eur_mwh / 1000 / eta,
@@ -72,9 +72,13 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
         # Move cost is linear in SOC change. A sliding minimum replaces the
         # quadratic scan over all start/end SOC pairs, including cycle budgets.
         for sign, bound in ((1, up), (-1, down)):
-            axis_lo, axis_hi = (lo, hi) if sign == 1 else (-hi, -lo)
+            base_axis_lo, axis_hi = (lo, hi) if sign == 1 else (-hi, -lo)
             for (budget_axis, nc, nd), sources in groups[sign].items():
                 sources.sort(key=lambda item: item[0])
+                # An out-of-range starting SOC may only move toward the
+                # configured window. Let those first moves progress in steps
+                # until they enter it instead of requiring a one-slot jump.
+                axis_lo = min(base_axis_lo, sources[0][0] + 1)
                 candidates, cursor = deque(), 0
                 begin = max(axis_lo, sources[0][0] + 1)
                 finish = min(axis_hi, sources[-1][0] + bound)

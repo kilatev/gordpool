@@ -60,8 +60,8 @@ class Battery:
             raise ValueError("Power must be in [0, 1000] kW")
         if not 0 <= self.min_soc_percent < self.max_soc_percent <= 100:
             raise ValueError("Invalid SOC window")
-        if not self.min_soc_percent <= self.initial_soc_percent <= self.max_soc_percent:
-            raise ValueError("Initial SOC must be inside configured window")
+        if not 0 <= self.initial_soc_percent <= 100:
+            raise ValueError("Initial SOC must be within [0, 100]")
         if not 0 < self.round_trip_efficiency <= 1:
             raise ValueError("Efficiency must be in (0, 1]")
         if self.degradation_eur_kwh < 0 or not 0 <= self.max_cycles_per_day <= 10:
@@ -89,7 +89,7 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
     eta = sqrt(b.round_trip_efficiency)
     lo, hi = ceil(b.min_soc_percent), floor(b.max_soc_percent)
     start = floor(b.initial_soc_percent + .5)  # Go math.Round for positive SOC
-    if not lo < hi or not lo <= start <= hi:
+    if not lo < hi:
         raise ValueError("SOC window is too narrow for the 1% grid")
     terminal = b.stored_energy_value_eur_kwh
     if terminal is None:
@@ -99,7 +99,11 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
     if limits is None:
         # ponytail: 1% SOC DP as in Go; continuous MILP when sub-percent moves matter.
         budget = min(cap, len(future) * 100) if cap is not None else 0
-        costs = {(a, u): -terminal * a * step for a in range(lo, hi + 1) for u in range(budget + 1)}
+        # Include physical SOC states outside the configured operating band so
+        # an out-of-range measured value can move toward the band over several
+        # intervals, or remain unchanged when the horizon is too short.
+        costs = {(a, u): -terminal * a * step
+                 for a in range(101) for u in range(budget + 1)}
         choices = []
         for p in reversed(future):
             dt = (p.end - p.start).total_seconds() / 3600
@@ -114,7 +118,13 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
             for a, used in costs:
                 best, best_d = float("inf"), 0
                 # Idle first means an equal-cost move never creates a gratuitous cycle.
-                for d in [0] + list(range(max(lo - a, -down), 0)) + list(range(1, min(hi - a, up) + 1)):
+                if a < lo:
+                    changes = range(1, min(hi - a, up) + 1)
+                elif a > hi:
+                    changes = range(max(lo - a, -down), 0)
+                else:
+                    changes = list(range(max(lo - a, -down), 0)) + list(range(1, min(hi - a, up) + 1))
+                for d in [0] + list(changes):
                     next_used = used + max(-d, 0) if cap is not None else 0
                     tail = costs.get((a + d, next_used), float("inf"))
                     value = moves[d] + tail + 1e-9 * abs(d)

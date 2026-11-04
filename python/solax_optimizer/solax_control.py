@@ -1,35 +1,184 @@
 """Apply the optimizer's best contiguous charge and discharge windows to SolaX."""
+import html
+import logging
 import os
 import subprocess
 import sys
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from math import sqrt
 from pathlib import Path
 from time import sleep
 from zoneinfo import ZoneInfo
 
-from .optimizer import Battery, UTC, optimize
+from .optimizer import Battery, UTC, optimize_periods
+from .periods import PeriodLimits
 from .solax_soc import read_soc
+from .solax_charge import read_periods
 
 
 def best_periods(plan, timezone="Europe/Riga"):
     zone = ZoneInfo(timezone)
-    def period(slot):
-        return tuple(datetime.fromisoformat(slot[key]).astimezone(zone).strftime("%H:%M")
+    def period(action):
+        window = next((w for w in plan["windows"] if w["action"] == action), None)
+        if not window:
+            return ("00:00", "00:00")
+        return tuple(datetime.fromisoformat(window[key]).astimezone(zone).strftime("%H:%M")
                      for key in ("start", "end"))
 
-    charge = min((s for s in plan["slots"] if s["action"] == "CHARGE"),
-                 key=lambda s: s["price_eur_mwh"], default=None)
-    discharge = max((s for s in plan["slots"] if s["action"] == "DISCHARGE"),
-                    key=lambda s: s["price_eur_mwh"], default=None)
-    return period(charge) if charge else ("00:00", "00:00"), \
-        period(discharge) if discharge else ("00:00", "00:00")
+    return period("CHARGE"), period("DISCHARGE")
+
+
+def record(message):
+    logging.info(message)
+    report = Path("state/report.html")
+    if report.exists():
+        stamp = datetime.now(ZoneInfo("Europe/Riga")).strftime("%Y-%m-%d %H:%M:%S %Z")
+        entry = f"<article><time>{stamp}</time><p>{html.escape(message)}</p></article>\n"
+        try:
+            content = report.read_text()
+            position = content.rfind("</html>")
+            report.write_text(content[:position] + entry + content[position:])
+        except OSError:
+            logging.exception("Could not append to state/report.html")
+
+
+def _local_time(day: date, value: str, zone: ZoneInfo) -> datetime:
+    wall_time = datetime.combine(day, time.fromisoformat(value))
+    candidates = {}
+    for fold in (0, 1):
+        candidate = wall_time.replace(tzinfo=zone, fold=fold)
+        utc = candidate.astimezone(UTC)
+        if utc.astimezone(zone).replace(tzinfo=None) == wall_time:
+            candidates[utc] = candidate
+    if len(candidates) != 1:
+        raise ValueError(f"Saved SolaX time {value} is ambiguous or invalid in {zone.key}")
+    return next(iter(candidates.values()))
+
+
+def _scheduled_windows(periods, start: datetime, end: datetime, timezone: str):
+    zone = ZoneInfo(timezone)
+    first = start.astimezone(zone).date() - timedelta(days=1)
+    last = end.astimezone(zone).date() + timedelta(days=1)
+    windows, day = [], first
+    while day <= last:
+        for action in ("charge", "discharge"):
+            start_time, end_time = periods[action]
+            if start_time == end_time:
+                continue
+            local_start = _local_time(day, start_time, zone)
+            local_end_day = day + timedelta(days=end_time < start_time)
+            local_end = _local_time(local_end_day, end_time, zone)
+            window_start, window_end = local_start.astimezone(UTC), local_end.astimezone(UTC)
+            if window_end > start and window_start < end:
+                windows.append((action, window_start, window_end))
+        day += timedelta(days=1)
+    windows.sort(key=lambda item: item[1])
+    for previous, current in zip(windows, windows[1:]):
+        if previous[2] > current[1]:
+            raise ValueError("Saved SolaX charge/discharge windows overlap")
+    return windows
+
+
+def forecast_soc(measured_soc: float, periods, start: datetime, end: datetime,
+                 battery: Battery, timezone="Europe/Riga"):
+    """Project the measured SOC through saved windows before a new window starts."""
+    if not start.tzinfo or not end.tzinfo or not 0 <= measured_soc <= 100:
+        raise ValueError("Forecast requires a zoned time range and SOC in [0, 100]")
+    if end <= start:
+        return measured_soc, []
+    windows = _scheduled_windows(periods, start, end, timezone)
+    boundaries = {start.astimezone(UTC), end.astimezone(UTC)}
+    for _, window_start, window_end in windows:
+        boundaries.add(max(window_start, start.astimezone(UTC)))
+        boundaries.add(min(window_end, end.astimezone(UTC)))
+    boundaries = sorted(boundaries)
+    soc = measured_soc
+    eta = sqrt(battery.round_trip_efficiency)
+    rates = {"charge": min(battery.max_charge_kw, 6 * eta),
+             "discharge": battery.max_discharge_kw}
+    for left, right in zip(boundaries, boundaries[1:]):
+        if right <= left:
+            continue
+        active = [action for action, window_start, window_end in windows
+                  if window_start <= left and window_end >= right]
+        if len(active) > 1:
+            raise ValueError("Cannot forecast overlapping SolaX charge/discharge periods")
+        if active:
+            hours = (right - left).total_seconds() / 3600
+            delta = rates[active[0]] * hours * 100 / battery.capacity_kwh
+            soc += delta if active[0] == "charge" else -delta
+            soc = min(100, max(0, soc))
+    considered = [{"action": action, "start": max(window_start, start.astimezone(UTC)).isoformat(),
+                  "end": min(window_end, end.astimezone(UTC)).isoformat()}
+                 for action, window_start, window_end in windows]
+    return soc, considered
+
+
+def plan_from_forecast(rows, soc, periods, now, timezone="Europe/Riga"):
+    battery = Battery()
+    limits = PeriodLimits(max_charge_windows=1, max_discharge_windows=1)
+    plan_now = now
+    forecast, considered = soc, []
+    for _ in range(96):
+        forecast, considered = forecast_soc(soc, periods, now, plan_now, battery, timezone)
+        plan = optimize_periods(rows, replace(battery, initial_soc_percent=forecast), plan_now, limits)
+        actions = sorted((w for w in plan["windows"] if w["action"] in ("CHARGE", "DISCHARGE")),
+                         key=lambda w: w["start"])
+        if not actions:
+            break
+        next_start = datetime.fromisoformat(actions[0]["start"]).astimezone(UTC)
+        if next_start <= plan_now:
+            break
+        # Existing SolaX periods remain the best available forecast until this
+        # first new action; recalculate the remaining horizon from its SOC.
+        plan_now = next_start
+    else:
+        raise ValueError("SOC forecast did not converge to the next planned window")
+
+    plan["soc_forecast"] = {
+        "measured_soc_percent": soc,
+        "projected_soc_percent": forecast,
+        "at": plan_now.isoformat(),
+        "saved_periods": periods,
+        "considered_periods": considered,
+        "power_assumption": "Battery charge/discharge limits; actual power may be lower",
+    }
+    return plan
 
 
 def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Europe/Riga"):
-    soc = read_soc(cdp_url, serial)
-    plan = optimize(rows, replace(Battery(), initial_soc_percent=soc), datetime.now(UTC))
+    now = datetime.now(UTC)
+    try:
+        soc = read_soc(cdp_url, serial)
+        periods = read_periods(cdp_url, serial)
+        plan = plan_from_forecast(rows, soc, periods, now, timezone)
+    except Exception as error:
+        record(f"Plan skipped: could not read SOC/schedule or calculate forecast ({type(error).__name__})")
+        raise
+    forecast = plan["soc_forecast"]
+    at = datetime.fromisoformat(forecast["at"]).astimezone(ZoneInfo(timezone))
+    record(f"SOC forecast: measured {forecast['measured_soc_percent']:.1f}%, "
+           f"projected {forecast['projected_soc_percent']:.1f}% at {at:%Y-%m-%d %H:%M %Z}; "
+           f"saved periods considered={forecast['considered_periods']}; "
+           f"all saved periods={periods}; {forecast['power_assumption']}")
     charge, discharge = best_periods(plan, timezone)
+    for window in plan["windows"]:
+        slots = [s for s in plan["slots"] if s["start"] >= window["start"] and s["end"] <= window["end"]]
+        prices = [s["price_eur_mwh"] for s in slots]
+        local_start = datetime.fromisoformat(window["start"]).astimezone(ZoneInfo(timezone))
+        local_end = datetime.fromisoformat(window["end"]).astimezone(ZoneInfo(timezone))
+        slot_prices = ", ".join(
+            f"{datetime.fromisoformat(s['start']).astimezone(ZoneInfo(timezone)):%H:%M}="
+            f"{s['price_eur_mwh']:.2f}"
+            for s in slots
+        )
+        record(f"Plan {window['action']}: {local_start:%Y-%m-%d %H:%M}–{local_end:%Y-%m-%d %H:%M} {timezone}; "
+               f"price EUR/MWh min/avg/max={min(prices):.2f}/{sum(prices)/len(prices):.2f}/{max(prices):.2f}; "
+               f"SOC {window['soc_start_percent']}%→{window['soc_end_percent']}%; "
+               f"slot prices={slot_prices}")
+    record(f"Applying SolaX schedule for {serial}: charge {charge[0]}–{charge[1]}, "
+           f"discharge {discharge[0]}–{discharge[1]}")
     command = [sys.executable, "-m", "solax_optimizer.solax_charge",
                "--login", "--cdp-url", cdp_url, "--serial", serial,
                "--start", charge[0], "--end", charge[1],
@@ -37,8 +186,11 @@ def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Eur
     try:
         subprocess.run(command, cwd=Path(__file__).resolve().parents[1], check=True, timeout=180)
     except subprocess.CalledProcessError:
+        record(f"SolaX settings page failed for {serial}; retrying once")
         sleep(2)
         subprocess.run(command, cwd=Path(__file__).resolve().parents[1], check=True, timeout=180)
+    record(f"SolaX schedule verified for {serial}: charge {charge[0]}–{charge[1]}, "
+           f"discharge {discharge[0]}–{discharge[1]}")
     return plan, charge, discharge
 
 
