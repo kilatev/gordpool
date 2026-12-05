@@ -1,9 +1,10 @@
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
+import os
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, JSONResponse
 from pydantic import BaseModel, Field
 
 from .optimizer import Battery, Price, UTC, optimize, optimize_periods
@@ -39,8 +40,28 @@ class PeriodPlanInput(PlanInput):
     battery: BatteryInput = Field(default_factory=lambda: BatteryInput(max_charge_kw=6))
 
 
+def allowed_report_users():
+    raw = os.environ.get("REPORT_ALLOWED_USERS")
+    if raw is None:
+        return None  # Local development; the container runner requires an allowlist.
+    users = frozenset(user.strip().casefold() for user in raw.split(",") if user.strip())
+    if not users or any("@" not in user or "*" in user for user in users):
+        raise ValueError("REPORT_ALLOWED_USERS must list explicit Tailscale login emails")
+    return users
+
+
 def create_app(path: Path = Path("state/prices.json")):
     app = FastAPI(title="SolaX price opportunities", version="0.1.0")
+    allowed = allowed_report_users()
+    if allowed is not None:
+        # Trust this identity only behind Tailscale Serve on the shared loopback.
+        # Serve removes client-supplied identity headers before adding its own.
+        @app.middleware("http")
+        async def tailnet_user(request, call_next):
+            login = request.headers.get("Tailscale-User-Login", "").casefold()
+            if request.url.path != "/healthz" and login not in allowed:
+                return JSONResponse({"detail": "Tailscale user is not allowed"}, status_code=403)
+            return await call_next(request)
     store = PriceStore(path)
     app.state.store = store
     static = Path(__file__).parent / "static"

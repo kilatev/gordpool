@@ -2,9 +2,9 @@ name: Python planner
 
 on:
   pull_request:
-    paths: ['python/**', '.github/workflows/python.yml']
+    paths: ['python/**', 'compose.report.yaml', 'deploy/**', 'justfile', '.github/workflows/python.yml']
   push:
-    paths: ['python/**', '.github/workflows/python.yml']
+    paths: ['python/**', 'compose.report.yaml', 'deploy/**', 'justfile', '.github/workflows/python.yml']
   workflow_dispatch:
     inputs:
       live_e2e:
@@ -16,6 +16,20 @@ permissions:
   contents: read
 
 jobs:
+  report-container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate private Compose without real secrets
+        env:
+          TAILSCALE_AUTHKEY: config-check-only
+          REPORT_ALLOWED_USERS: owner@example.test
+        run: docker compose -f compose.report.yaml config --quiet
+      - name: Build Python report image
+        run: docker build -f python/Dockerfile -t solax-report-ci python
+      - name: Offline container startup and restart checks
+        run: python3 deploy/smoke_report.py --image solax-report-ci
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 10
