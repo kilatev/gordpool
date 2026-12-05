@@ -20,7 +20,7 @@ def read_soc(cdp_url, serial, login=True, pass_vault="cli",
                     if is_solax_url(page.url)]
 
         def app_pages():
-            return [page for page in solax_pages() if urlsplit(page.url).path == "/green/"]
+            return [page for page in solax_pages() if urlsplit(page.url).path in ("/green/", "/blue/")]
 
         deadline = monotonic() + 30
         pages = solax_pages()
@@ -31,7 +31,7 @@ def read_soc(cdp_url, serial, login=True, pass_vault="cli",
         def read_pages():
             matches = []
             for page in pages:
-                if urlsplit(page.url).path != "/green/":
+                if urlsplit(page.url).path not in ("/green/", "/blue/"):
                     continue
                 page.wait_for_function("() => location.hash.includes('siteId=')", timeout=30000)
                 parts = urlsplit(page.url)
@@ -75,7 +75,7 @@ def read_soc(cdp_url, serial, login=True, pass_vault="cli",
                 raise RuntimeError("Could not identify the SolaX login page")
             login_pages[0].wait_for_function(
                 """() => (location.hostname === 'global.solaxcloud.com' &&
-                            location.pathname.startsWith('/green/')) ||
+                            ['/green/', '/blue/'].some(path => location.pathname.startsWith(path))) ||
                            (() => {
                              const visible = e => e.offsetWidth || e.offsetHeight || e.getClientRects().length;
                              return [...document.querySelectorAll('input[type="password"]')].some(visible) &&
