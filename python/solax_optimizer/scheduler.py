@@ -52,7 +52,8 @@ def main():
     with open("state/scheduler.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         store = PriceStore(Path("state/prices.json"))
-        logging.info("Refreshing prices and applying the latest plan at startup")
+        logging.info("Refreshing prices%s at startup",
+                     " and applying the latest plan" if control else " (inverter control disabled)")
         asyncio.run(refresh_and_apply(store, control))
         build_scheduler(store, control).run()
 

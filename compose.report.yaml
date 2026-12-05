@@ -1,0 +1,89 @@
+x-report: &report
+  image: ${SOLAX_REPORT_IMAGE:-gordpool-report:local}
+  build:
+    context: ./python
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  init-volumes:
+    <<: *report
+    command: [init-volumes]
+    user: "0:0"
+    restart: "no"
+    network_mode: none
+    cap_add: [CHOWN, FOWNER]
+    healthcheck:
+      disable: true
+    volumes:
+      - report-state:/app/state
+      - chromium-profile:/var/lib/solax/chromium
+      - tailscale-state:/var/lib/tailscale
+
+  tailscale:
+    image: tailscale/tailscale:v1.106.4
+    hostname: ${TAILSCALE_HOSTNAME:-solax-report}
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TAILSCALE_AUTHKEY:?Add a Tailscale auth key as a Coolify secret}
+      TS_AUTH_ONCE: "true"
+      TS_HOSTNAME: ${TAILSCALE_HOSTNAME:-solax-report}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_EXTRA_ARGS: --advertise-tags=tag:solax-report
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:41234
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./deploy/tailscale:/config:ro
+    depends_on:
+      init-volumes:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:41234/readyz]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  api:
+    <<: *report
+    command: [api]
+    network_mode: service:tailscale
+    environment:
+      SOLAX_CONTROL_ENABLED: "0"
+      REPORT_ALLOWED_USERS: ${REPORT_ALLOWED_USERS:?Set comma-separated Tailscale login emails}
+    volumes:
+      - report-state:/app/state
+    depends_on:
+      init-volumes:
+        condition: service_completed_successfully
+      tailscale:
+        condition: service_healthy
+
+  scheduler:
+    <<: *report
+    command: [scheduler]
+    environment:
+      SOLAX_CONTROL_ENABLED: "0"
+    volumes:
+      - report-state:/app/state
+    depends_on:
+      init-volumes:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+
+volumes:
+  report-state:
+  chromium-profile:
+  tailscale-state:
