@@ -1,5 +1,6 @@
 """Set an inverter charge period through an authenticated SolaX browser."""
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -9,6 +10,16 @@ START = "Forced Charge Period Start Time"
 END = "Forced Charge Period End Time"
 DISC_START = "Allowed Disc Period Start Time"
 DISC_END = "Allowed Disc Period End Time"
+SECOND_LABELS = ("Charge Period 2 Start Time", "Charge Period 2 End Time",
+                 "Allowed Disc Period 2 Start Time", "Allowed Disc Period 2 End Time")
+
+
+def period_labels(period_number):
+    if period_number == 1:
+        return START, END, DISC_START, DISC_END
+    if period_number == 2:
+        return SECOND_LABELS
+    raise ValueError("Period number must be 1 or 2")
 
 
 def time_value(value):
@@ -20,7 +31,7 @@ def time_value(value):
 def is_settings_url(url):
     parts = urlsplit(url)
     return (parts.scheme == "https" and parts.hostname == "global.solaxcloud.com"
-            and parts.path == "/green/remoteSetting/"
+            and parts.path in ("/green/remoteSetting/", "/blue/remoteSetting/")
             and parts.fragment.split("?", 1)[0] in ("/inverter", "/x3hybridg4basic"))
 
 
@@ -28,12 +39,12 @@ def is_solax_url(url):
     parts = urlsplit(url)
     return is_login_url(url) or (parts.scheme == "https"
                                  and parts.hostname == "global.solaxcloud.com"
-                                 and parts.path.startswith("/green/"))
+                                 and parts.path.startswith(("/green/", "/blue/")))
 
 
 def is_login_url(url):
     parts = urlsplit(url)
-    return (parts.scheme == "https" and parts.hostname == "solaxcloud.com"
+    return (parts.scheme == "https" and parts.hostname in ("solaxcloud.com", "www.solaxcloud.com")
             and parts.path == "/user-center/")
 
 
@@ -50,10 +61,14 @@ def pass_field(vault, item, name):
 
 
 def login_with_pass(page, vault, item, login_field):
-    username = pass_field(vault, item, login_field)
-    password = pass_field(vault, item, "password")
+    # Cloud secrets take precedence; preserve the existing local Proton Pass path.
+    username = os.environ.get("SOLAX_USERNAME")
+    password = os.environ.get("SOLAX_PASSWORD")
+    if username is None and password is None:
+        username = pass_field(vault, item, login_field)
+        password = pass_field(vault, item, "password")
     if not username or not password:
-        raise RuntimeError("The SolaX login fields in Proton Pass must not be empty")
+        raise RuntimeError("Both SolaX login credentials must be configured and nonempty")
     user_input = page.locator('input[type="text"]:visible, input[type="email"]:visible')
     password_input = page.locator('input[type="password"]:visible')
     if user_input.count() != 1 or password_input.count() != 1:
@@ -76,7 +91,7 @@ def login_with_pass(page, vault, item, login_field):
     print("Credentials submitted and terms agreement accepted. Waiting for sign-in.", flush=True)
     page.wait_for_function(
         "() => location.hostname === 'global.solaxcloud.com' "
-        "&& location.pathname.startsWith('/green/')", timeout=180000)
+        "&& ['/green/', '/blue/'].some(path => location.pathname.startsWith(path))", timeout=180000)
 
 
 def open_user_settings(browser, serial, login=False, pass_vault="cli",
@@ -151,14 +166,25 @@ def field(page, label):
     return page.get_by_text(label, exact=True).locator("..")
 
 
-def open_period(page, serial):
+def second_period_enabled(page):
+    # Scope Function to the observed Chrg&Dischrg Period content, not other modes.
+    content = page.get_by_text(START, exact=True).locator("../../..")
+    value = field(content, "Function").get_by_role("textbox").input_value().strip().casefold()
+    if value not in ("enable", "disable"):
+        raise RuntimeError("Could not read the saved Period2 Function state")
+    return value == "enable"
+
+
+def open_period(page, serial, period_number=1):
     from playwright.sync_api import expect
     expect(page.get_by_text("User Settings", exact=True)).to_be_visible()
     expect(page.get_by_text(serial, exact=True)).to_be_visible()
     page.get_by_text("Loading", exact=True).wait_for(state="hidden")
     if not page.get_by_text(START, exact=True).is_visible():
-        page.get_by_role("button", name=re.compile(r"^Chrg&Dischrg Period\s")).click()
-    for label in (START, END, DISC_START, DISC_END):
+        page.get_by_role("button", name=re.compile(r"^Chrg&Dischrg Period(?:\s|$)")).click()
+    if period_number == 2 and not second_period_enabled(page):
+        raise RuntimeError("Period2 Function is disabled; enable it manually before using period 2")
+    for label in period_labels(period_number):
         expect(field(page, label).get_by_role("textbox")).to_have_value(
             re.compile(r"^\d{2}:\d{2}$"))
 
@@ -173,12 +199,23 @@ def read_periods(cdp_url, serial, login=False, pass_vault="cli",
         browser = playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
         page = open_user_settings(browser, serial, login, pass_vault,
                                   pass_item, pass_login_field, settings_password)
-        return {
+        result = {
             "charge": (field(page, START).get_by_role("textbox").input_value(),
                        field(page, END).get_by_role("textbox").input_value()),
             "discharge": (field(page, DISC_START).get_by_role("textbox").input_value(),
                           field(page, DISC_END).get_by_role("textbox").input_value()),
         }
+        enabled = second_period_enabled(page)
+        result["period2"] = {"enabled": enabled}
+        if enabled:
+            open_period(page, serial, 2)
+            a, b, c, d = SECOND_LABELS
+            result["period2"].update(
+                charge=(field(page, a).get_by_role("textbox").input_value(),
+                        field(page, b).get_by_role("textbox").input_value()),
+                discharge=(field(page, c).get_by_role("textbox").input_value(),
+                           field(page, d).get_by_role("textbox").input_value()))
+        return result
 
 
 def set_time(page, label, value):
@@ -204,27 +241,41 @@ def set_time(page, label, value):
     return True
 
 
-def apply_period(page, serial, start, end, discharge_start=None, discharge_end=None):
-    from playwright.sync_api import expect
+def apply_period(page, serial, start, end, discharge_start=None, discharge_end=None,
+                 period_number=1, dry_run=False):
     if (discharge_start is None) != (discharge_end is None):
         raise ValueError("Both discharge start and end are required")
     for value in (start, end, discharge_start, discharge_end):
         if value is None:
             continue
         time_value(value)
-    open_period(page, serial)
-    pairs = ((START, start), (END, end), (DISC_START, discharge_start), (DISC_END, discharge_end))
+    labels = period_labels(period_number)
+    if period_number == 1:
+        open_period(page, serial)
+    else:
+        open_period(page, serial, period_number)
+    pairs = tuple(zip(labels, (start, end, discharge_start, discharge_end)))
     pairs = tuple((label, value) for label, value in pairs if value is not None)
     original = {label: field(page, label).get_by_role("textbox").input_value()
                 for label, _ in pairs}
-    print(f"Current charge: {original[START]}–{original[END]}; requested: {start}–{end}")
+    print(f"Period {period_number} current charge: {original[labels[0]]}–{original[labels[1]]}; requested: {start}–{end}")
     if discharge_start is not None:
-        print(f"Current discharge: {original[DISC_START]}–{original[DISC_END]}; "
+        print(f"Current discharge: {original[labels[2]]}–{original[labels[3]]}; "
               f"requested: {discharge_start}–{discharge_end}")
+    if dry_run:
+        print(f"Dry-run: period {period_number}; no settings saved")
+        return
+    from playwright.sync_api import expect
     for label, value in pairs:
         if set_time(page, label, value):
             page.reload()
-            open_period(page, serial)
+            if period_number == 1:
+                open_period(page, serial)
+            else:
+                open_period(page, serial, period_number)
+        expect(field(page, label).get_by_role("textbox")).to_have_value(value)
+    # Also check earlier fields after the final reload; later saves must not undo them.
+    for label, value in pairs:
         expect(field(page, label).get_by_role("textbox")).to_have_value(value)
     print(f"Verified saved charge period: {start}–{end}")
     if discharge_start is not None:
@@ -235,6 +286,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cdp-url", default="http://127.0.0.1:9222")
     parser.add_argument("--serial", required=True, help="Expected inverter serial number")
+    parser.add_argument("--period", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--dry-run", action="store_true", help="Read and compare settings without saving")
     parser.add_argument("--start", required=True, type=time_value)
     parser.add_argument("--end", required=True, type=time_value)
     parser.add_argument("--discharge-start", type=time_value)
@@ -254,7 +307,7 @@ def main():
             page = open_user_settings(browser, args.serial, args.login, args.pass_vault,
                                       args.pass_item, args.pass_login_field, args.settings_password)
             apply_period(page, args.serial, args.start, args.end,
-                         args.discharge_start, args.discharge_end)
+                         args.discharge_start, args.discharge_end, args.period, args.dry_run)
             # Stop Playwright's connection; do not close the user's browser.
     except RuntimeError as error:
         parser.exit(1, f"{error}\n")

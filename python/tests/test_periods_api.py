@@ -72,6 +72,10 @@ class PeriodApiTests(unittest.IsolatedAsyncioTestCase):
         rows = [dict(start=p.start.isoformat(), end=p.end.isoformat(), eur_mwh=p.eur_mwh) for p in curve([10, 400])]
         body = dict(prices=rows, now=T.isoformat(), battery={"initial_soc_percent": None})
         self.assertEqual((await self.client.post("/v1/plan/periods", json=body)).status_code, 422)
-        body["battery"]["initial_soc_percent"] = 95
+        body["battery"]["initial_soc_percent"] = 101
         self.assertEqual((await self.client.post("/v1/plan/periods", json=body)).status_code, 422)
+        # Current SOC may be outside the preferred 10–90% operating window.
+        for soc in (0, 95):
+            body["battery"]["initial_soc_percent"] = soc
+            self.assertEqual((await self.client.post("/v1/plan/periods", json=body)).status_code, 200)
 

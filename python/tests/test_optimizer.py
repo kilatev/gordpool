@@ -75,7 +75,7 @@ class OptimizerTests(unittest.TestCase):
 
     def test_battery_validation(self):
         for key,value in [("capacity_kwh",0),("max_charge_kw",-1),("round_trip_efficiency",1.1),
-                          ("min_soc_percent",95),("initial_soc_percent",0),("degradation_eur_kwh",-1),
+                          ("min_soc_percent",95),("initial_soc_percent",-1),("degradation_eur_kwh",-1),
                           ("max_cycles_per_day",-1),("max_discharge_kw",float("inf"))]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 optimize(curve([1,2]), replace(Battery(), **{key:value}), T)

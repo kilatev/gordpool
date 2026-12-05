@@ -8,7 +8,6 @@ from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from math import sqrt
 from pathlib import Path
-from time import sleep
 from zoneinfo import ZoneInfo
 
 from .optimizer import Battery, UTC, optimize_periods
@@ -17,10 +16,15 @@ from .solax_soc import read_soc
 from .solax_charge import read_periods
 
 
-def best_periods(plan, timezone="Europe/Riga"):
+def best_periods(plan, timezone="Europe/Riga", period_number=1):
+    if period_number not in (1, 2):
+        raise ValueError("Period number must be 1 or 2")
     zone = ZoneInfo(timezone)
     def period(action):
-        window = next((w for w in plan["windows"] if w["action"] == action), None)
+        windows = sorted((w for w in plan["windows"] if w["action"] == action), key=lambda w: w["start"])
+        if len(windows) > 2:
+            raise ValueError("SolaX supports at most two windows per action")
+        window = windows[period_number - 1] if len(windows) >= period_number else None
         if not window:
             return ("00:00", "00:00")
         return tuple(datetime.fromisoformat(window[key]).astimezone(zone).strftime("%H:%M")
@@ -61,9 +65,12 @@ def _scheduled_windows(periods, start: datetime, end: datetime, timezone: str):
     first = start.astimezone(zone).date() - timedelta(days=1)
     last = end.astimezone(zone).date() + timedelta(days=1)
     windows, day = [], first
+    saved = [periods]
+    if periods.get("period2", {}).get("enabled", False):
+        saved.append(periods["period2"])
     while day <= last:
-        for action in ("charge", "discharge"):
-            start_time, end_time = periods[action]
+        for action, (start_time, end_time) in ((action, period[action])
+                for period in saved for action in ("charge", "discharge")):
             if start_time == end_time:
                 continue
             local_start = _local_time(day, start_time, zone)
@@ -117,7 +124,8 @@ def forecast_soc(measured_soc: float, periods, start: datetime, end: datetime,
 
 def plan_from_forecast(rows, soc, periods, now, timezone="Europe/Riga"):
     battery = Battery()
-    limits = PeriodLimits(max_charge_windows=1, max_discharge_windows=1)
+    count = 2 if periods.get("period2", {}).get("enabled", False) else 1
+    limits = PeriodLimits(max_charge_windows=count, max_discharge_windows=count)
     plan_now = now
     forecast, considered = soc, []
     for _ in range(96):
@@ -163,6 +171,7 @@ def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Eur
            f"saved periods considered={forecast['considered_periods']}; "
            f"all saved periods={periods}; {forecast['power_assumption']}")
     charge, discharge = best_periods(plan, timezone)
+    second = best_periods(plan, timezone, 2) if periods["period2"]["enabled"] else None
     for window in plan["windows"]:
         slots = [s for s in plan["slots"] if s["start"] >= window["start"] and s["end"] <= window["end"]]
         prices = [s["price_eur_mwh"] for s in slots]
@@ -179,16 +188,27 @@ def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Eur
                f"slot prices={slot_prices}")
     record(f"Applying SolaX schedule for {serial}: charge {charge[0]}–{charge[1]}, "
            f"discharge {discharge[0]}–{discharge[1]}")
-    command = [sys.executable, "-m", "solax_optimizer.solax_charge",
-               "--login", "--cdp-url", cdp_url, "--serial", serial,
-               "--start", charge[0], "--end", charge[1],
-               "--discharge-start", discharge[0], "--discharge-end", discharge[1]]
-    try:
+    requested = [dict(charge=charge, discharge=discharge)]
+    if second:
+        requested.append(dict(charge=second[0], discharge=second[1]))
+    # Validate combined daily windows before the first write.
+    combined = {**requested[0], "period2": {"enabled": bool(second), **(requested[1] if second else {})}}
+    _scheduled_windows(combined, now, now + timedelta(hours=24), timezone)
+    for number, target in enumerate(requested, 1):
+        c, d = target["charge"], target["discharge"]
+        command = [sys.executable, "-m", "solax_optimizer.solax_charge",
+                   "--login", "--cdp-url", cdp_url, "--serial", serial, "--period", str(number),
+                   "--start", c[0], "--end", c[1],
+                   "--discharge-start", d[0], "--discharge-end", d[1]]
+        record(f"Applying SolaX period {number}: charge {c}, discharge {d}")
         subprocess.run(command, cwd=Path(__file__).resolve().parents[1], check=True, timeout=180)
-    except subprocess.CalledProcessError:
-        record(f"SolaX settings page failed for {serial}; retrying once")
-        sleep(2)
-        subprocess.run(command, cwd=Path(__file__).resolve().parents[1], check=True, timeout=180)
+    actual = read_periods(cdp_url, serial)
+    for number, target in enumerate(requested, 1):
+        saved = actual if number == 1 else actual["period2"]
+        if number == 2 and not saved["enabled"]:
+            raise RuntimeError("Period2 was disabled during schedule application")
+        if any(tuple(saved[action]) != tuple(target[action]) for action in ("charge", "discharge")):
+            raise RuntimeError(f"Period {number} final readback differs from requested schedule")
     record(f"SolaX schedule verified for {serial}: charge {charge[0]}–{charge[1]}, "
            f"discharge {discharge[0]}–{discharge[1]}")
     return plan, charge, discharge
