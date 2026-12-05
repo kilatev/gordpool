@@ -243,7 +243,6 @@ def set_time(page, label, value):
 
 def apply_period(page, serial, start, end, discharge_start=None, discharge_end=None,
                  period_number=1, dry_run=False):
-    from playwright.sync_api import expect
     if (discharge_start is None) != (discharge_end is None):
         raise ValueError("Both discharge start and end are required")
     for value in (start, end, discharge_start, discharge_end):
@@ -266,6 +265,7 @@ def apply_period(page, serial, start, end, discharge_start=None, discharge_end=N
     if dry_run:
         print(f"Dry-run: period {period_number}; no settings saved")
         return
+    from playwright.sync_api import expect
     for label, value in pairs:
         if set_time(page, label, value):
             page.reload()

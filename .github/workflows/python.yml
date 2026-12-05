@@ -29,8 +29,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e '.[test,browser]'
       - run: python -m playwright install --with-deps chromium
-      - name: Chromium report tests with real Uvicorn
-        run: python -m unittest tests.browser.test_report -v
+      - name: Chromium report and SolaX period fixture tests
+        run: python -m unittest tests.browser.test_report tests.test_solax_browser -v
       - uses: actions/upload-artifact@v4
         if: always()
         with:

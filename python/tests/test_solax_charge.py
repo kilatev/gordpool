@@ -80,7 +80,8 @@ class ChargeTests(unittest.TestCase):
 
     def test_dry_run_and_invalid_period_never_save(self):
         page = MagicMock()
-        with patch.object(charge, "open_period"), patch.object(charge, "field"), \
+        with patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}), \
+                patch.object(charge, "open_period"), patch.object(charge, "field"), \
                 patch.object(charge, "set_time") as saved:
             charge.apply_period(page, "test-sn", "12:00", "13:00", period_number=2, dry_run=True)
             saved.assert_not_called()
