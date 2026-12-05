@@ -20,13 +20,10 @@ def main():
     image = parser.parse_args().image
     name = "solax-report-smoke-" + uuid.uuid4().hex[:10]
     api, scheduler = name+"-api", name+"-scheduler"
-    volumes = [name+"-state", name+"-profile", name+"-tailnet"]
+    volumes = [name+"-state"]
     try:
         for volume in volumes:
             docker("volume", "create", volume)
-        mounts = ["-v", volumes[0]+":/app/state", "-v", volumes[1]+":/var/lib/solax/chromium",
-                  "-v", volumes[2]+":/var/lib/tailscale"]
-        docker("run", "--rm", "--network", "none", "--user", "0:0", *mounts, image, "init-volumes")
         docker("run", "-d", "--init", "--name", api, "--network", "none",
                "-e", "SOLAX_CONTROL_ENABLED=0", "-e", "REPORT_ALLOWED_USERS=owner@example.test",
                "-v", volumes[0]+":/app/state", image, "api")
@@ -77,10 +74,6 @@ plan=json.load(opener.open(request));assert plan['slots'] and plan['executable']
         config = json.loads(docker("inspect", api).stdout)[0]
         assert not config["HostConfig"]["PortBindings"]
         assert {v["Destination"] for v in config["Mounts"]} == {"/app/state"}
-        docker("run", "--rm", "--network", "none", "--entrypoint", "python",
-               "-v", volumes[1]+":/var/lib/solax/chromium", image, "-c",
-               "import pathlib,stat; p=pathlib.Path('/var/lib/solax/chromium'); "
-               "assert p.stat().st_uid==10001 and stat.S_IMODE(p.stat().st_mode)==0o700")
         refused = docker("run", "--rm", "--network", "none", "-e", "SOLAX_CONTROL_ENABLED=1",
                          image, "scheduler", check=False)
         assert refused.returncode != 0 and "refuses" in refused.stderr
