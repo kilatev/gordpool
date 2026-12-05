@@ -9,6 +9,53 @@ from solax_optimizer import solax_charge as charge
 
 
 class ChargeTests(unittest.TestCase):
+    def test_second_period_stages_disabled_and_enables_last(self):
+        for initially_enabled, target in ((True, ("12:00", "13:00", "18:00", "19:00")),
+                                          (False, ("12:00", "13:00", "18:00", "19:00")),
+                                          (True, ("00:00",)*4)):
+            state = {label: "01:00" for label in charge.SECOND_LABELS}
+            state["enabled"] = initially_enabled
+            events = []
+            def row(_page, label):
+                result = MagicMock()
+                result.get_by_role.return_value.input_value.side_effect = lambda: state[label]
+                return result
+            def function(_page, _serial, enabled):
+                state["enabled"] = enabled
+                events.append(("Function", enabled))
+            def write(_page, label, value):
+                self.assertFalse(state["enabled"])
+                state[label] = value
+                events.append((label, value))
+                return True
+            with patch.object(charge, "open_period"), patch.object(charge, "field", side_effect=row), \
+                    patch.object(charge, "second_period_enabled", side_effect=lambda p: state["enabled"]), \
+                    patch.object(charge, "select_second_function"), \
+                    patch.object(charge, "save_second_function", side_effect=function), \
+                    patch.object(charge, "set_time", side_effect=write):
+                charge.apply_second_period(MagicMock(), "test-sn", target)
+                self.assertEqual(state["enabled"], target != ("00:00",)*4)
+                self.assertEqual(tuple(state[k] for k in charge.SECOND_LABELS), target)
+                if initially_enabled:
+                    self.assertEqual(events[0], ("Function", False))
+                if state["enabled"]:
+                    self.assertEqual(events[-1], ("Function", True))
+                events.clear()
+                charge.apply_second_period(MagicMock(), "test-sn", target)
+                self.assertEqual(events, [])  # Idempotent when everything persisted.
+
+    def test_second_period_failure_never_enables(self):
+        with patch.object(charge, "open_period"), patch.object(charge, "field") as field, \
+                patch.object(charge, "second_period_values", return_value=("01:00",)*4), \
+                patch.object(charge, "second_period_enabled", return_value=False), \
+                patch.object(charge, "select_second_function"), \
+                patch.object(charge, "save_second_function") as function, \
+                patch.object(charge, "set_time", side_effect=RuntimeError("rejected")):
+            field.return_value.get_by_role.return_value.input_value.return_value = "01:00"
+            with self.assertRaises(RuntimeError):
+                charge.apply_second_period(MagicMock(), "test-sn", ("12:00", "13:00", "00:00", "00:00"))
+            function.assert_not_called()
+
     def test_environment_credentials_do_not_access_pass(self):
         page = MagicMock()
         page.locator.return_value.count.return_value = 1
@@ -65,24 +112,19 @@ class ChargeTests(unittest.TestCase):
                 charge.apply_period(page, "test-sn", "00:00", "00:00")
             self.assertEqual(events, [(charge.START, "00:00")])
 
-    def test_second_period_uses_its_own_labels_and_final_readback(self):
+    def test_second_period_dispatches_all_four_times(self):
         page = MagicMock()
-        api = types.ModuleType("playwright.sync_api")
-        api.expect = MagicMock()
-        with patch.dict(sys.modules, {"playwright.sync_api": api}), \
-                patch.object(charge, "open_period") as opened, patch.object(charge, "field"), \
-                patch.object(charge, "set_time", return_value=True) as saved:
+        with patch.object(charge, "apply_second_period") as apply:
             charge.apply_period(page, "test-sn", "12:00", "13:00", "18:00", "19:00", 2)
-            self.assertEqual([c.args[1] for c in saved.call_args_list], list(charge.SECOND_LABELS))
-            self.assertTrue(all(c.args == (page, "test-sn", 2) for c in opened.call_args_list))
-            self.assertEqual(page.reload.call_count, 4)
-            self.assertEqual(api.expect.return_value.to_have_value.call_count, 8)
+            apply.assert_called_once_with(page, "test-sn", ("12:00", "13:00", "18:00", "19:00"), False)
 
     def test_dry_run_and_invalid_period_never_save(self):
         page = MagicMock()
         with patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}), \
                 patch.object(charge, "open_period"), patch.object(charge, "field"), \
-                patch.object(charge, "set_time") as saved:
+                patch.object(charge, "set_time") as saved, \
+                patch.object(charge, "second_period_enabled", return_value=False), \
+                patch.object(charge, "second_period_values", return_value=("00:00",)*4):
             charge.apply_period(page, "test-sn", "12:00", "13:00", period_number=2, dry_run=True)
             saved.assert_not_called()
             with self.assertRaises(ValueError):
@@ -101,7 +143,7 @@ class ChargeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 charge.second_period_enabled(page)
 
-    def test_readback_includes_second_only_when_enabled(self):
+    def test_readback_includes_hidden_second_times_when_disabled(self):
         api = types.ModuleType("playwright.sync_api")
         api.sync_playwright = MagicMock()
         page = MagicMock()
@@ -120,11 +162,8 @@ class ChargeTests(unittest.TestCase):
                 result = charge.read_periods("http://test", "test-sn")
                 self.assertEqual(result["charge"], ("01:00", "02:00"))
                 self.assertEqual(result["period2"]["enabled"], enabled)
-                if enabled:
-                    self.assertEqual(result["period2"]["charge"], ("05:00", "06:00"))
-                    self.assertEqual(result["period2"]["discharge"], ("07:00", "08:00"))
-                else:
-                    self.assertNotIn("charge", result["period2"])
+                self.assertEqual(result["period2"]["charge"], ("05:00", "06:00"))
+                self.assertEqual(result["period2"]["discharge"], ("07:00", "08:00"))
                 write.assert_not_called()
 
 

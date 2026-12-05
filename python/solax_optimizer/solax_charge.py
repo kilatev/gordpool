@@ -175,6 +175,82 @@ def second_period_enabled(page):
     return value == "enable"
 
 
+def second_period_values(page):
+    # input_value also reads the observed fields when Function hides their rows.
+    return tuple(time_value(field(page, label).get_by_role("textbox", include_hidden=True).input_value())
+                 for label in SECOND_LABELS)
+
+
+def select_second_function(page, enabled):
+    """Change the local picker selection only; deliberately do not click Save."""
+    from playwright.sync_api import expect
+    if second_period_enabled(page) == enabled:
+        return False
+    content = page.get_by_text(START, exact=True).locator("../../..")
+    row = field(content, "Function")
+    row.get_by_role("textbox").click()
+    picker = page.locator(".van-picker:visible")
+    expect(picker).to_have_count(1)
+    columns = picker.locator(".van-picker-column")
+    expect(columns).to_have_count(1)
+    value = "Enable" if enabled else "Disable"
+    columns.get_by_role("button", name=value, exact=True).dispatch_event("click")
+    picker.get_by_role("button", name="Confirm", exact=True).click()
+    expect(row.get_by_role("textbox")).to_have_value(value)
+    return True
+
+
+def save_second_function(page, serial, enabled):
+    if select_second_function(page, enabled):
+        content = page.get_by_text(START, exact=True).locator("../../..")
+        field(content, "Function").get_by_role("button", name="Save", exact=True).click()
+        loading = page.get_by_text("Loading", exact=True)
+        loading.wait_for(state="visible")
+        loading.wait_for(state="hidden")
+    page.reload()
+    open_period(page, serial)
+    if second_period_enabled(page) != enabled:
+        raise RuntimeError("Period2 Function save did not persist")
+
+
+def apply_second_period(page, serial, values, dry_run=False):
+    """Stage all times with saved Function disabled, then enable only if needed."""
+    values = tuple(time_value(value) for value in values)
+    if len(values) != 4:
+        raise ValueError("All four Period2 times are required")
+    enabled = values[0] != values[1] or values[2] != values[3]
+    if not enabled:
+        values = ("00:00",) * 4
+    open_period(page, serial)
+    current_enabled = second_period_enabled(page)
+    current = second_period_values(page)
+    print(f"Period2 requested: Function={'Enable' if enabled else 'Disable'}, times={values}")
+    if dry_run or (current == values and current_enabled == enabled):
+        return
+    if current_enabled:
+        save_second_function(page, serial, False)
+    for label, value in zip(SECOND_LABELS, values):
+        if field(page, label).get_by_role("textbox", include_hidden=True).input_value() == value:
+            continue
+        # The disabled rows are hidden. Reveal them using an UNSAVED selection;
+        # each time field has its own Save. Never activate an old schedule first.
+        select_second_function(page, True)
+        set_time(page, label, value)
+        page.reload()
+        open_period(page, serial)
+        if second_period_enabled(page):
+            save_second_function(page, serial, False)
+            raise RuntimeError("Period2 unexpectedly enabled during time staging")
+        if field(page, label).get_by_role("textbox", include_hidden=True).input_value() != value:
+            raise RuntimeError("Period2 time save did not persist while disabled")
+    if second_period_values(page) != values:
+        raise RuntimeError("Period2 staged times differ from requested schedule")
+    if enabled:
+        save_second_function(page, serial, True)
+    if second_period_enabled(page) != enabled or second_period_values(page) != values:
+        raise RuntimeError("Period2 final readback differs from requested schedule")
+
+
 def open_period(page, serial, period_number=1):
     from playwright.sync_api import expect
     expect(page.get_by_text("User Settings", exact=True)).to_be_visible()
@@ -207,14 +283,8 @@ def read_periods(cdp_url, serial, login=False, pass_vault="cli",
         }
         enabled = second_period_enabled(page)
         result["period2"] = {"enabled": enabled}
-        if enabled:
-            open_period(page, serial, 2)
-            a, b, c, d = SECOND_LABELS
-            result["period2"].update(
-                charge=(field(page, a).get_by_role("textbox").input_value(),
-                        field(page, b).get_by_role("textbox").input_value()),
-                discharge=(field(page, c).get_by_role("textbox").input_value(),
-                           field(page, d).get_by_role("textbox").input_value()))
+        a, b, c, d = second_period_values(page)
+        result["period2"].update(charge=(a, b), discharge=(c, d))
         return result
 
 
@@ -250,10 +320,11 @@ def apply_period(page, serial, start, end, discharge_start=None, discharge_end=N
             continue
         time_value(value)
     labels = period_labels(period_number)
-    if period_number == 1:
-        open_period(page, serial)
-    else:
-        open_period(page, serial, period_number)
+    if period_number == 2:
+        return apply_second_period(page, serial,
+                                   (start, end, discharge_start or "00:00", discharge_end or "00:00"),
+                                   dry_run)
+    open_period(page, serial)
     pairs = tuple(zip(labels, (start, end, discharge_start, discharge_end)))
     pairs = tuple((label, value) for label, value in pairs if value is not None)
     original = {label: field(page, label).get_by_role("textbox").input_value()
@@ -269,10 +340,7 @@ def apply_period(page, serial, start, end, discharge_start=None, discharge_end=N
     for label, value in pairs:
         if set_time(page, label, value):
             page.reload()
-            if period_number == 1:
-                open_period(page, serial)
-            else:
-                open_period(page, serial, period_number)
+            open_period(page, serial)
         expect(field(page, label).get_by_role("textbox")).to_have_value(value)
     # Also check earlier fields after the final reload; later saves must not undo them.
     for label, value in pairs:

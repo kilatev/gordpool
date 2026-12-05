@@ -124,8 +124,9 @@ def forecast_soc(measured_soc: float, periods, start: datetime, end: datetime,
 
 def plan_from_forecast(rows, soc, periods, now, timezone="Europe/Riga"):
     battery = Battery()
-    count = 2 if periods.get("period2", {}).get("enabled", False) else 1
-    limits = PeriodLimits(max_charge_windows=count, max_discharge_windows=count)
+    # Consider both periods even if the device currently has Period2 disabled.
+    # The optimizer's tie-break favours fewer windows when the economics tie.
+    limits = PeriodLimits(max_charge_windows=2, max_discharge_windows=2)
     plan_now = now
     forecast, considered = soc, []
     for _ in range(96):
@@ -171,7 +172,10 @@ def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Eur
            f"saved periods considered={forecast['considered_periods']}; "
            f"all saved periods={periods}; {forecast['power_assumption']}")
     charge, discharge = best_periods(plan, timezone)
-    second = best_periods(plan, timezone, 2) if periods["period2"]["enabled"] else None
+    second = best_periods(plan, timezone, 2)
+    second_enabled = any(start != end for start, end in second)
+    record("Period2: Enable — optimizer selected a second economic window" if second_enabled
+           else "Period2: Disable and clear — no second economic window selected")
     for window in plan["windows"]:
         slots = [s for s in plan["slots"] if s["start"] >= window["start"] and s["end"] <= window["end"]]
         prices = [s["price_eur_mwh"] for s in slots]
@@ -188,11 +192,10 @@ def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Eur
                f"slot prices={slot_prices}")
     record(f"Applying SolaX schedule for {serial}: charge {charge[0]}–{charge[1]}, "
            f"discharge {discharge[0]}–{discharge[1]}")
-    requested = [dict(charge=charge, discharge=discharge)]
-    if second:
-        requested.append(dict(charge=second[0], discharge=second[1]))
+    requested = [dict(charge=charge, discharge=discharge),
+                 dict(charge=second[0], discharge=second[1])]
     # Validate combined daily windows before the first write.
-    combined = {**requested[0], "period2": {"enabled": bool(second), **(requested[1] if second else {})}}
+    combined = {**requested[0], "period2": {"enabled": second_enabled, **requested[1]}}
     _scheduled_windows(combined, now, now + timedelta(hours=24), timezone)
     for number, target in enumerate(requested, 1):
         c, d = target["charge"], target["discharge"]
@@ -205,8 +208,8 @@ def apply_best_plan(rows, serial, cdp_url="http://127.0.0.1:9222", timezone="Eur
     actual = read_periods(cdp_url, serial)
     for number, target in enumerate(requested, 1):
         saved = actual if number == 1 else actual["period2"]
-        if number == 2 and not saved["enabled"]:
-            raise RuntimeError("Period2 was disabled during schedule application")
+        if number == 2 and saved["enabled"] != second_enabled:
+            raise RuntimeError("Period2 Function differs from requested state")
         if any(tuple(saved[action]) != tuple(target[action]) for action in ("charge", "discharge")):
             raise RuntimeError(f"Period {number} final readback differs from requested schedule")
     record(f"SolaX schedule verified for {serial}: charge {charge[0]}–{charge[1]}, "
