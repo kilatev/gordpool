@@ -29,13 +29,21 @@ class PeriodBrowserTests(unittest.TestCase):
         self.context = self.browser.new_context()
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
+        self.page.set_default_timeout(5000)
         labels = (charge.START, charge.END, charge.DISC_START, charge.DISC_END) + charge.SECOND_LABELS
         html = """<p>User Settings</p><p>test-sn</p><button>Chrg&amp;Dischrg Period</button>
         <div class='van-collapse-item__wrapper'><div class='van-collapse-item__content' id='fields'></div></div>
         <div id='loading' hidden>Loading</div><script>
         const labels = LABELS;
+        function record(label,value) {
+          const writes=JSON.parse(localStorage.getItem('writes')||'[]');
+          writes.push({label,value,enabled:localStorage.getItem('Function')==='Enable'});
+          localStorage.setItem('writes',JSON.stringify(writes));
+        }
+        function loadingCycle() {loading.hidden=false;setTimeout(()=>loading.hidden=true,250)}
         for (const label of labels) {
           const row = document.createElement('div');
+          if (label.includes('Period 2')) row.dataset.second='1';
           row.innerHTML = '<div></div><input readonly><button>Save</button>';
           row.firstChild.textContent = label;
           const input = row.querySelector('input');
@@ -56,13 +64,39 @@ class PeriodBrowserTests(unittest.TestCase):
             picker.append(confirm); document.body.append(picker);
           };
           row.querySelector('button').onclick=()=>{
-            localStorage.setItem(label,input.value);loading.hidden=false;
-            setTimeout(()=>loading.hidden=true,250);
+            record(label,input.value);
+            if (localStorage.getItem('rejectLabel')!==label) localStorage.setItem(label,input.value);
+            loadingCycle();
           };
           fields.append(row);
         }
         const fn=document.createElement('div');
-        fn.innerHTML='<div>Function</div><input readonly value="Enable">';fields.append(fn);
+        fn.innerHTML='<div>Function</div><input id="functionInput" readonly><button>Save</button>';fields.append(fn);
+        const functionInput=fn.querySelector('input');
+        functionInput.value=localStorage.getItem('Function')||'Disable';
+        function visibility() {
+          document.querySelectorAll('[data-second]').forEach(row=>row.hidden=functionInput.value!=='Enable');
+        }
+        visibility();
+        functionInput.onclick=()=>{
+          const picker=document.createElement('div');picker.className='van-picker';
+          const col=document.createElement('div');col.className='van-picker-column';
+          let selected=functionInput.value;
+          for (const value of ['Disable','Enable']) {
+            const button=document.createElement('button');button.textContent=value;
+            button.onclick=()=>selected=value;col.append(button);
+          }
+          picker.append(col);
+          const confirm=document.createElement('button');confirm.textContent='Confirm';
+          confirm.onclick=()=>{functionInput.value=selected;visibility();picker.remove()};
+          picker.append(confirm);document.body.append(picker);
+        };
+        fn.querySelector('button').onclick=()=>{
+          record('Function',functionInput.value);
+          if (!(functionInput.value==='Enable' && localStorage.getItem('rejectEnable')))
+            localStorage.setItem('Function',functionInput.value);
+          loadingCycle();
+        };
         </script>""".replace("LABELS", json.dumps(labels))
         self.context.route("https://period-fixture.test/**", lambda route: route.fulfill(body=html,content_type="text/html"))
         self.page.goto("https://period-fixture.test/")
@@ -73,12 +107,39 @@ class PeriodBrowserTests(unittest.TestCase):
             self.assertEqual(charge.field(self.page,label).get_by_role("textbox").input_value(),"00:00")
         for label,value in zip(charge.SECOND_LABELS,("12:15","13:45","18:00","20:30")):
             self.assertEqual(charge.field(self.page,label).get_by_role("textbox").input_value(),value)
-        self.assertEqual(self.page.evaluate("localStorage.length"),4)
+        self.assertTrue(charge.second_period_enabled(self.page))
+        writes=self.page.evaluate("JSON.parse(localStorage.writes)")
+        self.assertTrue(all(not w['enabled'] for w in writes if w['label']!='Function'))
+        self.assertEqual(writes[-1]['value'],'Enable')
+        charge.apply_period(self.page,"test-sn","12:15","13:45","18:00","20:30",2)
+        self.assertEqual(self.page.evaluate("JSON.parse(localStorage.writes)"),writes)
 
-    def test_disabled_second_period_and_dry_run_never_write(self):
+    def test_dry_run_never_writes_or_changes_function(self):
         charge.apply_period(self.page,"test-sn","01:00","02:00",period_number=2,dry_run=True)
         self.assertEqual(self.page.evaluate("localStorage.length"),0)
-        charge.field(self.page,"Function").get_by_role("textbox").evaluate("e=>e.value='Disable'")
+        self.assertFalse(charge.second_period_enabled(self.page))
+
+    def test_no_second_window_disables_first_then_clears_all_times(self):
+        self.page.evaluate("labels=>{localStorage.Function='Enable';for(const l of labels)localStorage.setItem(l,'03:00')}",list(charge.SECOND_LABELS))
+        self.page.reload()
+        charge.apply_period(self.page,"test-sn","00:00","00:00","00:00","00:00",2)
+        self.assertFalse(charge.second_period_enabled(self.page))
+        self.assertEqual(charge.second_period_values(self.page),("00:00",)*4)
+        writes=self.page.evaluate("JSON.parse(localStorage.writes)")
+        self.assertEqual((writes[0]['label'],writes[0]['value']),('Function','Disable'))
+        self.assertTrue(all(not w['enabled'] for w in writes[1:]))
+        self.assertFalse(any(w['label']=='Function' and w['value']=='Enable' for w in writes))
+
+    def test_rejected_time_save_keeps_period_disabled(self):
+        self.page.evaluate("label=>localStorage.rejectLabel=label",charge.SECOND_LABELS[0])
         with self.assertRaises(RuntimeError):
             charge.apply_period(self.page,"test-sn","01:00","02:00",period_number=2)
-        self.assertEqual(self.page.evaluate("localStorage.length"),0)
+        self.assertFalse(charge.second_period_enabled(self.page))
+        writes=self.page.evaluate("JSON.parse(localStorage.writes)")
+        self.assertFalse(any(w['label']=='Function' and w['value']=='Enable' for w in writes))
+
+    def test_rejected_function_enable_is_detected(self):
+        self.page.evaluate("localStorage.rejectEnable='1'")
+        with self.assertRaises(RuntimeError):
+            charge.apply_period(self.page,"test-sn","01:00","02:00",period_number=2)
+        self.assertFalse(charge.second_period_enabled(self.page))
