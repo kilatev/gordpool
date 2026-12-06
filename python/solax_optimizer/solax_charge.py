@@ -214,7 +214,7 @@ def save_second_function(page, serial, enabled):
 
 
 def apply_second_period(page, serial, values, dry_run=False):
-    """Stage all times with saved Function disabled, then enable only if needed."""
+    """Save Enable before editing the fields, which are hidden when disabled."""
     values = tuple(time_value(value) for value in values)
     if len(values) != 4:
         raise ValueError("All four Period2 times are required")
@@ -227,26 +227,26 @@ def apply_second_period(page, serial, values, dry_run=False):
     print(f"Period2 requested: Function={'Enable' if enabled else 'Disable'}, times={values}")
     if dry_run or (current == values and current_enabled == enabled):
         return
-    if current_enabled:
-        save_second_function(page, serial, False)
+    if not current_enabled:
+        if not enabled:
+            raise RuntimeError("Cannot clear hidden Period2 times without activating the old schedule")
+        print("Period2: saving Enable before editing times")
+        save_second_function(page, serial, True)
+    open_period(page, serial, period_number=2)
     for label, value in zip(SECOND_LABELS, values):
-        if field(page, label).get_by_role("textbox", include_hidden=True).input_value() == value:
+        if field(page, label).get_by_role("textbox").input_value() == value:
             continue
-        # The disabled rows are hidden. Reveal them using an UNSAVED selection;
-        # each time field has its own Save. Never activate an old schedule first.
-        select_second_function(page, True)
+        print(f"Period2: saving {label}={value}")
         set_time(page, label, value)
         page.reload()
-        open_period(page, serial)
-        if second_period_enabled(page):
-            save_second_function(page, serial, False)
-            raise RuntimeError("Period2 unexpectedly enabled during time staging")
-        if field(page, label).get_by_role("textbox", include_hidden=True).input_value() != value:
-            raise RuntimeError("Period2 time save did not persist while disabled")
+        open_period(page, serial, period_number=2)
+        if field(page, label).get_by_role("textbox").input_value() != value:
+            raise RuntimeError(f"Period2 {label} did not persist")
     if second_period_values(page) != values:
-        raise RuntimeError("Period2 staged times differ from requested schedule")
-    if enabled:
-        save_second_function(page, serial, True)
+        raise RuntimeError("Period2 saved times differ from requested schedule")
+    if not enabled:
+        print("Period2: saving Disable after clearing times")
+        save_second_function(page, serial, False)
     if second_period_enabled(page) != enabled or second_period_values(page) != values:
         raise RuntimeError("Period2 final readback differs from requested schedule")
 

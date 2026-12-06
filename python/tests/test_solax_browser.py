@@ -75,7 +75,7 @@ class PeriodBrowserTests(unittest.TestCase):
         const functionInput=fn.querySelector('input');
         functionInput.value=localStorage.getItem('Function')||'Disable';
         function visibility() {
-          document.querySelectorAll('[data-second]').forEach(row=>row.hidden=functionInput.value!=='Enable');
+          document.querySelectorAll('[data-second]').forEach(row=>row.hidden=localStorage.getItem('Function')!=='Enable');
         }
         visibility();
         functionInput.onclick=()=>{
@@ -88,7 +88,7 @@ class PeriodBrowserTests(unittest.TestCase):
           }
           picker.append(col);
           const confirm=document.createElement('button');confirm.textContent='Confirm';
-          confirm.onclick=()=>{functionInput.value=selected;visibility();picker.remove()};
+          confirm.onclick=()=>{functionInput.value=selected;picker.remove()};
           picker.append(confirm);document.body.append(picker);
         };
         fn.querySelector('button').onclick=()=>{
@@ -109,8 +109,9 @@ class PeriodBrowserTests(unittest.TestCase):
             self.assertEqual(charge.field(self.page,label).get_by_role("textbox").input_value(),value)
         self.assertTrue(charge.second_period_enabled(self.page))
         writes=self.page.evaluate("JSON.parse(localStorage.writes)")
-        self.assertTrue(all(not w['enabled'] for w in writes if w['label']!='Function'))
-        self.assertEqual(writes[-1]['value'],'Enable')
+        self.assertEqual((writes[0]['label'],writes[0]['value']),('Function','Enable'))
+        self.assertEqual([w['label'] for w in writes[1:]],list(charge.SECOND_LABELS))
+        self.assertTrue(all(w['enabled'] for w in writes[1:]))
         charge.apply_period(self.page,"test-sn","12:15","13:45","18:00","20:30",2)
         self.assertEqual(self.page.evaluate("JSON.parse(localStorage.writes)"),writes)
 
@@ -119,27 +120,29 @@ class PeriodBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("localStorage.length"),0)
         self.assertFalse(charge.second_period_enabled(self.page))
 
-    def test_no_second_window_disables_first_then_clears_all_times(self):
+    def test_no_second_window_clears_times_then_disables(self):
         self.page.evaluate("labels=>{localStorage.Function='Enable';for(const l of labels)localStorage.setItem(l,'03:00')}",list(charge.SECOND_LABELS))
         self.page.reload()
         charge.apply_period(self.page,"test-sn","00:00","00:00","00:00","00:00",2)
         self.assertFalse(charge.second_period_enabled(self.page))
         self.assertEqual(charge.second_period_values(self.page),("00:00",)*4)
         writes=self.page.evaluate("JSON.parse(localStorage.writes)")
-        self.assertEqual((writes[0]['label'],writes[0]['value']),('Function','Disable'))
-        self.assertTrue(all(not w['enabled'] for w in writes[1:]))
+        self.assertEqual((writes[-1]['label'],writes[-1]['value']),('Function','Disable'))
+        self.assertEqual([w['label'] for w in writes[:-1]],list(charge.SECOND_LABELS))
+        self.assertTrue(all(w['enabled'] for w in writes[:-1]))
         self.assertFalse(any(w['label']=='Function' and w['value']=='Enable' for w in writes))
 
-    def test_rejected_time_save_keeps_period_disabled(self):
+    def test_rejected_time_save_stops_before_next_field(self):
         self.page.evaluate("label=>localStorage.rejectLabel=label",charge.SECOND_LABELS[0])
         with self.assertRaises(RuntimeError):
             charge.apply_period(self.page,"test-sn","01:00","02:00",period_number=2)
-        self.assertFalse(charge.second_period_enabled(self.page))
         writes=self.page.evaluate("JSON.parse(localStorage.writes)")
-        self.assertFalse(any(w['label']=='Function' and w['value']=='Enable' for w in writes))
+        self.assertEqual([w['label'] for w in writes],['Function',charge.SECOND_LABELS[0]])
 
     def test_rejected_function_enable_is_detected(self):
         self.page.evaluate("localStorage.rejectEnable='1'")
         with self.assertRaises(RuntimeError):
             charge.apply_period(self.page,"test-sn","01:00","02:00",period_number=2)
         self.assertFalse(charge.second_period_enabled(self.page))
+        writes=self.page.evaluate("JSON.parse(localStorage.writes)")
+        self.assertEqual([w['label'] for w in writes],['Function'])
