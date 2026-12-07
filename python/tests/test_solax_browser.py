@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import unittest
+from unittest.mock import patch
 
 from solax_optimizer import solax_charge as charge
 
@@ -47,7 +48,11 @@ class PeriodBrowserTests(unittest.TestCase):
           row.innerHTML = '<div></div><input readonly><button>Save</button>';
           row.firstChild.textContent = label;
           const input = row.querySelector('input');
-          input.value = localStorage.getItem(label) || '00:00';
+          const hydrate = () => {
+            input.value = localStorage.getItem(label) || '00:00';
+          };
+          const delay = Number(localStorage.getItem('hydrateDelay') || 0);
+          if (delay) setTimeout(hydrate, delay); else hydrate();
           input.onclick = () => {
             const picker = document.createElement('div'); picker.className='van-picker';
             let selected = input.value.split(':');
@@ -97,9 +102,20 @@ class PeriodBrowserTests(unittest.TestCase):
             localStorage.setItem('Function',functionInput.value);
           loadingCycle();
         };
+        if (localStorage.getItem('hangScript')) {
+          const script = document.createElement('script');
+          script.src = '/slow.js'; document.head.append(script);
+        }
         </script>""".replace("LABELS", json.dumps(labels))
         self.context.route("https://period-fixture.test/**", lambda route: route.fulfill(body=html,content_type="text/html"))
+        self.pending_scripts = []
+        self.context.route("**/slow.js", lambda route: self.pending_scripts.append(route))
+        self.addCleanup(self.finish_pending_scripts)
         self.page.goto("https://period-fixture.test/")
+
+    def finish_pending_scripts(self):
+        for route in self.pending_scripts:
+            route.abort()
 
     def test_second_period_persists_without_touching_first(self):
         charge.apply_period(self.page, "test-sn", "12:15", "13:45", "18:00", "20:30", 2)
@@ -146,3 +162,26 @@ class PeriodBrowserTests(unittest.TestCase):
         self.assertFalse(charge.second_period_enabled(self.page))
         writes=self.page.evaluate("JSON.parse(localStorage.writes)")
         self.assertEqual([w['label'] for w in writes],['Function'])
+
+    def test_save_verifies_even_when_unrelated_script_never_finishes(self):
+        self.page.set_default_timeout(1200)
+        self.page.evaluate("localStorage.hangScript='1'")
+        charge.apply_period(self.page, "test-sn", "10:15", "00:00")
+        self.assertEqual(self.page.evaluate("document.readyState"), "interactive")
+        self.assertEqual(self.page.evaluate("JSON.parse(localStorage.writes)"),
+                         [{"label": charge.START, "value": "10:15", "enabled": False}])
+
+    def test_read_waits_for_times_after_the_form_is_visible(self):
+        self.page.evaluate("localStorage.hydrateDelay='5500'")
+        self.page.reload()
+        self.assertEqual(charge.field(self.page, charge.START).get_by_role("textbox").input_value(), "")
+        charge.apply_period(self.page, "test-sn", "10:15", "11:45", dry_run=True)
+        self.assertIsNone(self.page.evaluate("localStorage.getItem('writes')"))
+
+    def test_invalid_time_fails_closed_before_save(self):
+        charge.field(self.page, charge.END).get_by_role("textbox").evaluate(
+            "(input) => { input.value = '99:99'; }")
+        with patch.object(charge, "SETTINGS_FIELD_TIMEOUT_MS", 350):
+            with self.assertRaises(AssertionError):
+                charge.apply_period(self.page, "test-sn", "10:15", "11:45")
+        self.assertIsNone(self.page.evaluate("localStorage.getItem('writes')"))
