@@ -13,6 +13,8 @@ DISC_END = "Allowed Disc Period End Time"
 SECOND_LABELS = ("Charge Period 2 Start Time", "Charge Period 2 End Time",
                  "Allowed Disc Period 2 Start Time", "Allowed Disc Period 2 End Time")
 
+TIME_PATTERN = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+SETTINGS_FIELD_TIMEOUT_MS = 12000
 
 def period_labels(period_number):
     if period_number == 1:
@@ -23,7 +25,7 @@ def period_labels(period_number):
 
 
 def time_value(value):
-    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+    if not TIME_PATTERN.fullmatch(value):
         raise argparse.ArgumentTypeError("Expected HH:MM, from 00:00 to 23:59")
     return value
 
@@ -207,7 +209,7 @@ def save_second_function(page, serial, enabled):
         loading = page.get_by_text("Loading", exact=True)
         loading.wait_for(state="visible")
         loading.wait_for(state="hidden")
-    page.reload()
+    reload_settings(page)
     open_period(page, serial)
     if second_period_enabled(page) != enabled:
         raise RuntimeError("Period2 Function save did not persist")
@@ -238,7 +240,7 @@ def apply_second_period(page, serial, values, dry_run=False):
             continue
         print(f"Period2: saving {label}={value}")
         set_time(page, label, value)
-        page.reload()
+        reload_settings(page)
         open_period(page, serial, period_number=2)
         if field(page, label).get_by_role("textbox").input_value() != value:
             raise RuntimeError(f"Period2 {label} did not persist")
@@ -251,6 +253,10 @@ def apply_second_period(page, serial, values, dry_run=False):
         raise RuntimeError("Period2 final readback differs from requested schedule")
 
 
+def reload_settings(page):
+    # Wait for the document, then let open_period wait for the inverter form.
+    return page.reload(wait_until="domcontentloaded")
+
 def open_period(page, serial, period_number=1):
     from playwright.sync_api import expect
     expect(page.get_by_text("User Settings", exact=True)).to_be_visible()
@@ -262,7 +268,7 @@ def open_period(page, serial, period_number=1):
         raise RuntimeError("Period2 Function is disabled; enable it manually before using period 2")
     for label in period_labels(period_number):
         expect(field(page, label).get_by_role("textbox")).to_have_value(
-            re.compile(r"^\d{2}:\d{2}$"))
+            re.compile(f"^{TIME_PATTERN.pattern}$"), timeout=SETTINGS_FIELD_TIMEOUT_MS)
 
 
 def read_periods(cdp_url, serial, login=False, pass_vault="cli",
@@ -339,7 +345,7 @@ def apply_period(page, serial, start, end, discharge_start=None, discharge_end=N
     from playwright.sync_api import expect
     for label, value in pairs:
         if set_time(page, label, value):
-            page.reload()
+            reload_settings(page)
             open_period(page, serial)
         expect(field(page, label).get_by_role("textbox")).to_have_value(value)
     # Also check earlier fields after the final reload; later saves must not undo them.
