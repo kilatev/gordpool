@@ -11,11 +11,38 @@ def prefer(candidate, incumbent):
 
 
 @dataclass(frozen=True)
+class HomeImportTariff:
+    spot_multiplier: float
+    delivery_eur_kwh: float
+    vat_multiplier: float
+    minimum_margin_eur_kwh: float
+
+    def import_rate(self, spot_eur_mwh):
+        """Marginal household import price, excluding fixed monthly fees."""
+        return (spot_eur_mwh / 1000 * self.spot_multiplier + self.delivery_eur_kwh) * self.vat_multiplier
+
+
+RIGA_WINTER_IMPORT = HomeImportTariff(0.995, 0.03962, 1.21, 0.01)
+
+
+def self_consumption_rates(spot_eur_mwh, tariff, eta, wear_eur_kwh):
+    """Charge cost and avoided import net of wear, per battery-side kWh.
+
+    The margin is a decision hurdle per kWh eventually delivered to the house,
+    charged only to grid charging. Discharging existing energy has no hurdle.
+    """
+    rate = tariff.import_rate(spot_eur_mwh) if tariff else spot_eur_mwh / 1000
+    hurdle = tariff.minimum_margin_eur_kwh * eta if tariff else 0
+    return rate / eta + hurdle, rate * eta - wear_eur_kwh
+
+
+@dataclass(frozen=True)
 class PeriodLimits:
     horizon_hours: float = 24
     max_charge_windows: int = 2
     max_discharge_windows: int = 2
     max_grid_charge_kw: float = 6
+    import_tariff: HomeImportTariff | None = None
 
     def validate(self):
         if not isfinite(self.horizon_hours) or not 0 < self.horizon_hours <= 24:
@@ -50,8 +77,9 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
         down = min(100, floor(battery.max_discharge_kw * hours / step + 1e-9))
         current, previous = {}, {}
         groups = {1: defaultdict(list), -1: defaultdict(list)}
-        coefficients = {1: step * price.eur_mwh / 1000 / eta,
-                        -1: step * (price.eur_mwh / 1000 * eta - battery.degradation_eur_kwh)}
+        charge, discharge = self_consumption_rates(price.eur_mwh, limits.import_tariff, eta,
+                                                   battery.degradation_eur_kwh)
+        coefficients = {1: step * charge, -1: step * discharge}
         for state, value in costs.items():
             level, used, charges, discharges, action = state
             # HOLD closes an active window without moving energy.
