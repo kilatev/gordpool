@@ -16,13 +16,15 @@ class HomeImportTariff:
     delivery_eur_kwh: float
     vat_multiplier: float
     minimum_margin_eur_kwh: float
+    discharge_bridge_dip_eur_kwh: float | None = None
 
     def import_rate(self, spot_eur_mwh):
         """Marginal household import price, excluding fixed monthly fees."""
         return (spot_eur_mwh / 1000 * self.spot_multiplier + self.delivery_eur_kwh) * self.vat_multiplier
 
 
-RIGA_WINTER_IMPORT = HomeImportTariff(0.995, 0.03962, 1.21, 0.01)
+RIGA_WINTER_IMPORT = HomeImportTariff(0.995, 0.03962, 1.21, 0.01,
+                                     discharge_bridge_dip_eur_kwh=0.05)
 
 
 def self_consumption_rates(spot_eur_mwh, tariff, eta, wear_eur_kwh):
@@ -50,6 +52,9 @@ class PeriodLimits:
         for count in (self.max_charge_windows, self.max_discharge_windows):
             if type(count) is not int or not 0 <= count <= 2:
                 raise ValueError("Window counts must be integers in [0, 2]")
+        dip = self.import_tariff.discharge_bridge_dip_eur_kwh if self.import_tariff else None
+        if dip is not None and (not isfinite(dip) or dip <= 0):
+            raise ValueError("Discharge bridge dip must be positive and finite")
         if not isfinite(self.max_grid_charge_kw) or not 0 <= self.max_grid_charge_kw <= 6:
             raise ValueError("Grid charge power must be in [0, 6] kW")
 
@@ -71,10 +76,19 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
     initial = (start, 0, 0, 0, 0)
     costs = {initial: (0.0, 0, 0)}
     parents = []
-    for price in prices:
+    tariff = limits.import_tariff
+    dip = tariff.discharge_bridge_dip_eur_kwh if tariff else None
+    rates = [tariff.import_rate(p.eur_mwh) for p in prices] if dip is not None else []
+    for i, price in enumerate(prices):
         hours = (price.end - price.start).total_seconds() / 3600
         up = min(100, floor(charge_power * hours / step + 1e-9))
         down = min(100, floor(battery.max_discharge_kw * hours / step + 1e-9))
+        # SolaX receives a time window, not per-slot kWh limits. Do not let a
+        # token discharge join two peaks across a sharp quarter-hour trough:
+        # score either HOLD or a full discharge slot there.
+        trough = (dip is not None and 0 < i < len(prices) - 1
+                  and all((p.end - p.start).total_seconds() == 900 for p in prices[i-1:i+2])
+                  and min(rates[i - 1], rates[i + 1]) - rates[i] >= dip)
         current, previous = {}, {}
         groups = {1: defaultdict(list), -1: defaultdict(list)}
         charge, discharge = self_consumption_rates(price.eur_mwh, limits.import_tariff, eta,
@@ -100,6 +114,7 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
         # Move cost is linear in SOC change. A sliding minimum replaces the
         # quadratic scan over all start/end SOC pairs, including cycle budgets.
         for sign, bound in ((1, up), (-1, down)):
+            minimum_move = bound if sign == -1 and trough else 1
             base_axis_lo, axis_hi = (lo, hi) if sign == 1 else (-hi, -lo)
             for (budget_axis, nc, nd), sources in groups[sign].items():
                 sources.sort(key=lambda item: item[0])
@@ -111,7 +126,7 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
                 begin = max(axis_lo, sources[0][0] + 1)
                 finish = min(axis_hi, sources[-1][0] + bound)
                 for position in range(begin, finish + 1):
-                    while cursor < len(sources) and sources[cursor][0] < position:
+                    while cursor < len(sources) and sources[cursor][0] <= position - minimum_move:
                         item = sources[cursor]
                         while candidates and prefer(item[1], candidates[-1][1]):
                             candidates.pop()

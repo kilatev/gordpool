@@ -113,3 +113,15 @@ curl -H 'Content-Type: application/json' --data-binary @examples/request.json ht
 ```
 
 Все перечисленные тесты и offline replay используют синтетические входы. Они не запускают scheduler, браузер SolaX или Cloud API.
+
+### Sharp one-quarter troughs in the Riga winter profile
+
+SolaX receives a start/end window, not per-quarter energy limits. A tiny
+discharge used only to join two neighboring peaks can therefore authorize
+much more battery use than the model budgets. In the Riga winter profile,
+if each neighboring complete 15-minute interval is at least €0.05/kWh
+more expensive (marginal household import with VAT), the planner prices
+discharge in that trough at a full battery-power step for the quarter or
+chooses HOLD. This conservatively scores exposure to a cheap interval,
+does not prohibit economically warranted full discharge, and retains the
+two-window limit. It does not infer actual household load.
