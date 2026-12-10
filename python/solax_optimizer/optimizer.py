@@ -208,7 +208,8 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
             max_discharge_windows=limits.max_discharge_windows,
             max_grid_charge_kw=limits.max_grid_charge_kw,
             effective_charge_battery_kw=min(b.max_charge_kw, limits.max_grid_charge_kw * eta),
-            window_semantics="Contiguous active UTC intervals; HOLD closes a window",
+            window_semantics=("Full slot permissions, windows limited at encoding" if limits.rolling
+                              else "Contiguous active UTC intervals; HOLD closes a window"),
             terminal_value_eur_kwh=terminal,
         )
     return result

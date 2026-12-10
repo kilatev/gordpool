@@ -1,0 +1,12 @@
+--- a/continuous.py
++++ b/continuous.py
+@@ -8,2 +8,3 @@
+ from solax_optimizer import solax_charge as ui
++from solax_optimizer.rolling import rolling_schedule
+ from solax_optimizer.solax_clock import clock_slot, observe_clock, read_clock, shift_schedule
+@@ -253,4 +254,3 @@
+     if active(live,now,offset): return "skip_active_window_after_prices"
+-    p.END=now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
+-    target=p.proposal(rows,now,soc)
++    target=rolling_schedule(rows,now,soc,sample["live_riga"],p.ZONE.key)
+     sample["target_riga"]=target
