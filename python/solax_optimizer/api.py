@@ -2,12 +2,14 @@ from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 import os
+from typing import Tuple
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, Response, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, constr, validator
 
 from .optimizer import Battery, Price, UTC, optimize, optimize_periods
+from .rolling import rolling_schedule
 from .service import PriceStore
 
 
@@ -38,6 +40,36 @@ class PlanInput(BaseModel):
 
 class PeriodPlanInput(PlanInput):
     battery: BatteryInput = Field(default_factory=lambda: BatteryInput(max_charge_kw=6))
+
+
+ClockTime = constr(regex=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+Window = Tuple[ClockTime, ClockTime]
+
+
+class RegisterPair(BaseModel):
+    charge: Window
+    discharge: Window
+
+
+class SecondRegisterPair(RegisterPair):
+    enabled: bool
+
+
+class RigaSchedule(RegisterPair):
+    period2: SecondRegisterPair
+
+
+class RollingPlanInput(BaseModel):
+    now: datetime
+    soc: float = Field(ge=0, le=100)
+    live_riga: RigaSchedule
+    prices: list[PriceInput] | None = None
+
+    @validator("now")
+    def require_offset(cls, stamp):
+        if stamp.utcoffset() is None:
+            raise ValueError("now must include a timezone offset")
+        return stamp
 
 
 def allowed_report_users():
@@ -101,13 +133,15 @@ def create_app(path: Path = Path("state/prices.json")):
         except (OSError, ValueError) as exc:
             raise HTTPException(503, "Price refresh failed; previous snapshot retained") from exc
 
+    def read_prices(supplied):
+        if supplied is None:
+            return store.read()
+        return [Price(p.start, p.end, p.eur_mwh) for p in supplied], {
+            "source": "request", "warnings": []}
+
     async def build_plan(request: PlanInput, planner):
         try:
-            if request.prices is None:
-                rows, meta = store.read()
-            else:
-                rows = [Price(p.start, p.end, p.eur_mwh) for p in request.prices]
-                meta = {"source":"request", "warnings":[]}
+            rows, meta = read_prices(request.prices)
             b = Battery(**{f.name:getattr(request.battery, f.name) for f in fields(Battery)})
             result = planner(rows, b, request.now or datetime.now(UTC))
             result["price_source"] = {k:v for k,v in meta.items() if k != "prices"}
@@ -124,6 +158,22 @@ def create_app(path: Path = Path("state/prices.json")):
     @app.post("/v1/plan/periods")
     async def period_plan(request: PeriodPlanInput):
         return await build_plan(request, optimize_periods)
+
+    @app.post("/v1/plan/rolling")
+    def rolling(request: RollingPlanInput):
+        """Preview the same register schedule as the running controller; never write it."""
+        try:
+            rows, meta = read_prices(request.prices)
+            windows = rolling_schedule(rows, request.now, request.soc, request.live_riga.dict())
+        except OSError as exc:
+            raise HTTPException(503, "No price snapshot") from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if windows is None:
+            raise HTTPException(409, "No safe rolling schedule for these inputs")
+        return {"kind": "rolling_preview", "executable": False, "now": request.now,
+                "soc": request.soc, "schedule_riga": windows,
+                "price_source": {k: v for k, v in meta.items() if k != "prices"}}
 
     return app
 

@@ -11,18 +11,52 @@ def prefer(candidate, incumbent):
 
 
 @dataclass(frozen=True)
+class HomeImportTariff:
+    spot_multiplier: float
+    delivery_eur_kwh: float
+    vat_multiplier: float
+    minimum_margin_eur_kwh: float
+    discharge_bridge_dip_eur_kwh: float | None = None
+
+    def import_rate(self, spot_eur_mwh):
+        """Marginal household import price, excluding fixed monthly fees."""
+        return (spot_eur_mwh / 1000 * self.spot_multiplier + self.delivery_eur_kwh) * self.vat_multiplier
+
+
+RIGA_WINTER_IMPORT = HomeImportTariff(0.995, 0.03962, 1.21, 0.01,
+                                     discharge_bridge_dip_eur_kwh=0.05)
+
+
+def self_consumption_rates(spot_eur_mwh, tariff, eta, wear_eur_kwh):
+    """Charge cost and avoided import net of wear, per battery-side kWh.
+
+    The margin is a decision hurdle per kWh eventually delivered to the house,
+    charged only to grid charging. Discharging existing energy has no hurdle.
+    """
+    rate = tariff.import_rate(spot_eur_mwh) if tariff else spot_eur_mwh / 1000
+    hurdle = tariff.minimum_margin_eur_kwh * eta if tariff else 0
+    return rate / eta + hurdle, rate * eta - wear_eur_kwh
+
+
+@dataclass(frozen=True)
 class PeriodLimits:
     horizon_hours: float = 24
     max_charge_windows: int = 2
     max_discharge_windows: int = 2
     max_grid_charge_kw: float = 6
+    import_tariff: HomeImportTariff | None = None
+    rolling: bool = False
 
     def validate(self):
-        if not isfinite(self.horizon_hours) or not 0 < self.horizon_hours <= 24:
-            raise ValueError("Period horizon must be in (0, 24] hours")
+        horizon_max = 48 if self.rolling else 24
+        if not isfinite(self.horizon_hours) or not 0 < self.horizon_hours <= horizon_max:
+            raise ValueError(f"Period horizon must be in (0, {horizon_max}] hours")
         for count in (self.max_charge_windows, self.max_discharge_windows):
             if type(count) is not int or not 0 <= count <= 2:
                 raise ValueError("Window counts must be integers in [0, 2]")
+        dip = self.import_tariff.discharge_bridge_dip_eur_kwh if self.import_tariff else None
+        if dip is not None and (not isfinite(dip) or dip <= 0):
+            raise ValueError("Discharge bridge dip must be positive and finite")
         if not isfinite(self.max_grid_charge_kw) or not 0 <= self.max_grid_charge_kw <= 6:
             raise ValueError("Grid charge power must be in [0, 6] kW")
 
@@ -37,6 +71,9 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
     step = battery.capacity_kwh / 100
     eta = battery.round_trip_efficiency ** .5
     charge_power = min(battery.max_charge_kw, limits.max_grid_charge_kw * eta)
+    if limits.rolling:
+        return choose_permission_moves(prices, battery, start, lo, hi, terminal, cap,
+                                       limits.import_tariff, charge_power)
     # Each discharge window can traverse the SOC range only once.
     if cap is not None and cap >= limits.max_discharge_windows * (hi - lo):
         cap = None
@@ -44,14 +81,24 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
     initial = (start, 0, 0, 0, 0)
     costs = {initial: (0.0, 0, 0)}
     parents = []
-    for price in prices:
+    tariff = limits.import_tariff
+    dip = tariff.discharge_bridge_dip_eur_kwh if tariff else None
+    rates = [tariff.import_rate(p.eur_mwh) for p in prices] if dip is not None else []
+    for i, price in enumerate(prices):
         hours = (price.end - price.start).total_seconds() / 3600
         up = min(100, floor(charge_power * hours / step + 1e-9))
         down = min(100, floor(battery.max_discharge_kw * hours / step + 1e-9))
+        # SolaX receives a time window, not per-slot kWh limits. Do not let a
+        # token discharge join two peaks across a sharp quarter-hour trough:
+        # score either HOLD or a full discharge slot there.
+        trough = (dip is not None and 0 < i < len(prices) - 1
+                  and all((p.end - p.start).total_seconds() == 900 for p in prices[i-1:i+2])
+                  and min(rates[i - 1], rates[i + 1]) - rates[i] >= dip)
         current, previous = {}, {}
         groups = {1: defaultdict(list), -1: defaultdict(list)}
-        coefficients = {1: step * price.eur_mwh / 1000 / eta,
-                        -1: step * (price.eur_mwh / 1000 * eta - battery.degradation_eur_kwh)}
+        charge, discharge = self_consumption_rates(price.eur_mwh, limits.import_tariff, eta,
+                                                   battery.degradation_eur_kwh)
+        coefficients = {1: step * charge, -1: step * discharge}
         for state, value in costs.items():
             level, used, charges, discharges, action = state
             # HOLD closes an active window without moving energy.
@@ -72,6 +119,7 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
         # Move cost is linear in SOC change. A sliding minimum replaces the
         # quadratic scan over all start/end SOC pairs, including cycle budgets.
         for sign, bound in ((1, up), (-1, down)):
+            minimum_move = bound if sign == -1 and trough else 1
             base_axis_lo, axis_hi = (lo, hi) if sign == 1 else (-hi, -lo)
             for (budget_axis, nc, nd), sources in groups[sign].items():
                 sources.sort(key=lambda item: item[0])
@@ -83,7 +131,7 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
                 begin = max(axis_lo, sources[0][0] + 1)
                 finish = min(axis_hi, sources[-1][0] + bound)
                 for position in range(begin, finish + 1):
-                    while cursor < len(sources) and sources[cursor][0] < position:
+                    while cursor < len(sources) and sources[cursor][0] <= position - minimum_move:
                         item = sources[cursor]
                         while candidates and prefer(item[1], candidates[-1][1]):
                             candidates.pop()
@@ -110,6 +158,46 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
         value = (cost - terminal * key[0] * step, throughput, key[2] + key[3], active_slots)
         if best is None or prefer(value, best):
             state, best = key, value
+    return _reconstruct_moves(state, parents)
+
+
+def choose_permission_moves(prices, battery, start, lo, hi, terminal, cap, tariff, charge_power):
+    """Plan full slot permissions; the register limit applies only at encoding."""
+    step = battery.capacity_kwh / 100
+    eta = battery.round_trip_efficiency ** .5
+    initial = (start, 0, 0)
+    costs, parents = {initial: (0.0, 0, 0)}, []
+    for price in prices:
+        hours = (price.end - price.start).total_seconds() / 3600
+        up = floor(charge_power * hours / step + 1e-9)
+        down = floor(battery.max_discharge_kw * hours / step + 1e-9)
+        charge, discharge = self_consumption_rates(price.eur_mwh, tariff, eta,
+                                                   battery.degradation_eur_kwh)
+        current, previous = {}, {}
+        for state, value in costs.items():
+            level, used, action = state
+            for move in dict.fromkeys((0, max(0, min(up, hi - level)),
+                                       -max(0, min(down, level - lo)))):
+                sign = (move > 0) - (move < 0)
+                next_used = used + max(0, -move) if cap is not None else 0
+                if cap is not None and next_used > cap:
+                    continue
+                key = (level + move, next_used, sign)
+                candidate = (value[0] + move * step * (charge if move > 0 else discharge),
+                             value[1] + abs(move), value[2] + (sign != 0 and sign != action))
+                if key not in current or prefer(candidate, current[key]):
+                    current[key], previous[key] = candidate, state
+        costs = current
+        parents.append(previous)
+    state, best = None, None
+    for key, value in costs.items():
+        candidate = (value[0] - terminal * key[0] * step, *value[1:])
+        if best is None or prefer(candidate, best):
+            state, best = key, candidate
+    return _reconstruct_moves(state, parents)
+
+
+def _reconstruct_moves(state, parents):
     moves = []
     for previous in reversed(parents):
         parent = previous[state]

@@ -91,9 +91,13 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
     start = floor(b.initial_soc_percent + .5)  # Go math.Round for positive SOC
     if not lo < hi:
         raise ValueError("SOC window is too narrow for the 1% grid")
+    tariff = limits.import_tariff if limits else None
+    def import_rate(p):
+        return tariff.import_rate(p.eur_mwh) if tariff else p.eur_mwh / 1000
+
     terminal = b.stored_energy_value_eur_kwh
     if terminal is None:
-        terminal = median(p.eur_mwh / 1000 for p in future)
+        terminal = median(import_rate(p) for p in future)
     hours = sum((p.end - p.start).total_seconds() / 3600 for p in future)
     cap = floor(b.max_cycles_per_day * hours / 24 * (hi - lo) + 1e-9) if b.max_cycles_per_day else None
     if limits is None:
@@ -149,8 +153,8 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
         ac = energy / eta if d > 0 else energy * eta
         action = "CHARGE" if d > 0 else "DISCHARGE" if d < 0 else "HOLD"
         buy, use = max(ac, 0), max(-ac, 0)
-        purchase_cost += buy * p.eur_mwh / 1000
-        avoided_cost += use * p.eur_mwh / 1000
+        purchase_cost += buy * import_rate(p)
+        avoided_cost += use * import_rate(p)
         wear += max(-energy, 0) * b.degradation_eur_kwh
         imported += buy
         delivered += use
@@ -190,13 +194,22 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
                              "Power limits and wear are battery-side; prices exclude tariff add-ons.",
                              "Terminal value is a modelling assumption, not cash income."])
 
+    if tariff:
+        hurdle_cost = imported * b.round_trip_efficiency * tariff.minimum_margin_eur_kwh
+        result["summary"]["charge_margin_hurdle_eur"] = hurdle_cost
+        result["summary"]["objective_benefit_eur"] -= hurdle_cost
+        result["assumptions"][2] = (
+            "Power and wear are battery-side; import rates include variable delivery and VAT, "
+            "not fixed fees. Discharge replaces import, not export."
+        )
     if limits is not None:
         result["planning_constraints"] = dict(
             horizon_hours=limits.horizon_hours, max_charge_windows=limits.max_charge_windows,
             max_discharge_windows=limits.max_discharge_windows,
             max_grid_charge_kw=limits.max_grid_charge_kw,
             effective_charge_battery_kw=min(b.max_charge_kw, limits.max_grid_charge_kw * eta),
-            window_semantics="Contiguous active UTC intervals; HOLD closes a window",
+            window_semantics=("Full slot permissions, windows limited at encoding" if limits.rolling
+                              else "Contiguous active UTC intervals; HOLD closes a window"),
             terminal_value_eur_kwh=terminal,
         )
     return result
