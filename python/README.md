@@ -202,3 +202,30 @@ Scheduler всегда синхронизирует оба набора, вкл�
 
 
 Проверка автоматического Function: тесты Chromium моделируют отдельный Save каждого поля, скрытые строки при Disable, сохранение Function отдельно от локального выбора, отказы записи времени и включения. Реальная запись Function/времён на устройстве ещё не выполнялась из-за недоступного чтения сохранённых значений (Loading); при отказе реального UI автоматизация останавливается, не обходит защиту и не переходит к включению старого расписания.
+
+### Load-aware simplex benchmark
+
+`POST /v1/plan/simplex` is read-only and never programs SolaX. It returns an
+offline benchmark using the submitted load and a fixed terminal battery
+state of charge, not the live rolling plan. The solver is HiGHS dual simplex.
+HTTP access uses the existing report allowlist.
+
+```json
+{
+  "battery": {"start_pct": 10, "end_pct": 10},
+  "slots": [
+    {"start": "2026-12-11T00:00:00+02:00", "minutes": 15, "net_load_kwh": 1, "import_eur_kwh": 0.10},
+    {"start": "2026-12-11T00:15:00+02:00", "minutes": 15, "net_load_kwh": 1, "import_eur_kwh": 0.40}
+  ]
+}
+```
+
+Slots must be aligned, contiguous, 5 or 15 minutes long, and cover at most
+48 hours. Load is home demand minus directly used PV, expressed in kWh per
+slot. Optional `pv_surplus_kwh` is unused PV available to charge the battery.
+For a historical replay submit variable all-in import tariffs in every slot,
+as above. For published intervals omit the tariff in every slot to read the
+existing Gordpool price snapshot and apply its configured winter import tariff.
+Results include a no-battery baseline, grid and wear costs, and the simulated
+import, charging, discharging and SOC per slot. The benchmark does not model
+SolaX's two register windows or export sales.
