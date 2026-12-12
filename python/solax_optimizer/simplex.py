@@ -59,4 +59,3 @@ def optimize(slots, cfg):
                          end_soc_pct=float(state*100/cap)))
     return dict(cost_eur=grid_eur+wear_eur, grid_eur=grid_eur, wear_eur=wear_eur,
                 no_battery_eur=baseline, slots=plan)
-
