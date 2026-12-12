@@ -1,5 +1,5 @@
 from dataclasses import fields
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import os
 from typing import Tuple
@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, constr, validator
 
 from .optimizer import Battery, Price, UTC, optimize, optimize_periods
 from .rolling import rolling_schedule
+from .periods import RIGA_WINTER_IMPORT
+from .simplex import optimize as optimize_simplex
 from .service import PriceStore
 
 
@@ -70,6 +72,44 @@ class RollingPlanInput(BaseModel):
         if stamp.utcoffset() is None:
             raise ValueError("now must include a timezone offset")
         return stamp
+
+
+
+class SimplexBatteryInput(BaseModel):
+    capacity_kwh: float = Field(14, gt=0, le=1000)
+    min_pct: float = Field(10, ge=0, lt=100)
+    max_pct: float = Field(100, gt=0, le=100)
+    start_pct: float = Field(ge=0, le=100)
+    end_pct: float = Field(ge=0, le=100)
+    charge_kw: float = Field(6.5, ge=0, le=1000)
+    discharge_kw: float = Field(5, ge=0, le=1000)
+    round_trip_efficiency: float = Field(.85, gt=0, le=1)
+    wear_eur_kwh: float = Field(.03, ge=0, le=100)
+
+
+class SimplexSlotInput(BaseModel):
+    start: datetime
+    minutes: int = 5
+    net_load_kwh: float = Field(ge=0, le=1000)
+    pv_surplus_kwh: float = Field(0, ge=0, le=1000)
+    import_eur_kwh: float | None = Field(None, ge=0, le=1000)
+
+    @validator("start")
+    def require_offset(cls, stamp):
+        if stamp.utcoffset() is None:
+            raise ValueError("start must include a timezone offset")
+        return stamp
+
+    @validator("minutes")
+    def supported_resolution(cls, value):
+        if value not in (5, 15):
+            raise ValueError("minutes must be 5 or 15")
+        return value
+
+
+class SimplexPlanInput(BaseModel):
+    battery: SimplexBatteryInput
+    slots: list[SimplexSlotInput] = Field(min_items=1, max_items=576)
 
 
 def allowed_report_users():
@@ -174,6 +214,48 @@ def create_app(path: Path = Path("state/prices.json")):
         return {"kind": "rolling_preview", "executable": False, "now": request.now,
                 "soc": request.soc, "schedule_riga": windows,
                 "price_source": {k: v for k, v in meta.items() if k != "prices"}}
+
+    @app.post("/v1/plan/simplex")
+    def simplex(request: SimplexPlanInput):
+        """Estimate costs from supplied load without changing the inverter or its schedule."""
+        rows = []
+        previous_end = None
+        explicit = request.slots[0].import_eur_kwh is not None
+        snapshot = {}
+        if not explicit:
+            try:
+                price_rows, _ = store.read()
+                snapshot = {p.start.astimezone(UTC): p for p in price_rows}
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise HTTPException(503, "No valid price snapshot") from exc
+        for slot in request.slots:
+            t = slot.start.astimezone(UTC)
+            end = t + timedelta(minutes=slot.minutes)
+            if t.minute % slot.minutes or t.second or t.microsecond or (
+                    previous_end is not None and previous_end != t):
+                raise HTTPException(422, "Slots must be aligned, ordered, and contiguous")
+            if (slot.import_eur_kwh is not None) != explicit:
+                raise HTTPException(422, "Supply the import rate for every slot or omit it for every slot")
+            rate = slot.import_eur_kwh
+            if rate is None:
+                p = snapshot.get(t.replace(minute=t.minute//15*15))
+                if p is None or end > p.end.astimezone(UTC):
+                    raise HTTPException(422, "No published price for a requested slot")
+                rate = RIGA_WINTER_IMPORT.import_rate(p.eur_mwh)
+            rows.append(dict(start=slot.start.isoformat(), hours=slot.minutes/60,
+                             import_eur_kwh=rate, net_load_kwh=slot.net_load_kwh,
+                             pv_surplus_kwh=slot.pv_surplus_kwh))
+            previous_end = end
+        if previous_end - request.slots[0].start.astimezone(UTC) > timedelta(hours=48):
+            raise HTTPException(422, "At most 48 hours")
+        try:
+            result = optimize_simplex(rows, request.battery.dict())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"kind": "simplex_benchmark", "executable": False, "solver": "highs-ds",
+                "price_source": "request" if explicit else "gordpool_snapshot",
+                "assumptions": ["Load supplied by the caller", "No discharge to grid",
+                                "SolaX rolling register limits are not modeled"], **result}
 
     return app
 
