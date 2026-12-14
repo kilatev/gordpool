@@ -1,9 +1,11 @@
 """Offline quarter-hour replay of the published Nord Pool LV curve."""
+import json
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 from solax_optimizer.optimizer import QUARTER
-from solax_optimizer.rolling import rolling_plan, rolling_schedule
+from solax_optimizer.rolling import BATTERY, LIMITS, rolling_plan, rolling_schedule
 from solax_optimizer.solax_control import _scheduled_windows
 from tests.test_optimizer import curve
 from tests.test_window_bridge import LV_2026_12_10, RIGA
@@ -48,7 +50,7 @@ class RollingTest(unittest.TestCase):
         self.assertGreater(sum(w["action"] == "DISCHARGE" for w in midnight_plan["windows"]), 2)
         target = rolling_schedule(ROWS, PREVIOUS, 10, CLEAR)
         self.assertEqual(target["charge"], ["00:00", "00:45"])
-        self.assertEqual(target["period2"]["charge"], ["01:30", "02:00"])
+        self.assertEqual(target["period2"]["charge"], ["01:45", "02:00"])
         self.assertEqual(midnight_plan["slots"][4]["action"], "HOLD")  # 01:00, €150/MWh
 
     def test_quarter_hour_replay_reuses_registers_after_missed_cycle(self):
@@ -73,7 +75,7 @@ class RollingTest(unittest.TestCase):
             self.assertLessEqual(len(windows), 1)
             action = windows[0][0] if windows else "hold"
             activity.append(action)
-            # Same nominal 1%-grid model as the planner: 5 kW DC for 15 min.
+            # Example readback with lower charging power than the planning bound.
             if action == "charge":
                 soc = min(90, soc + 12)
             if action == "discharge":
@@ -100,3 +102,56 @@ class RollingTest(unittest.TestCase):
         self.assertIsNone(rolling_schedule(ROWS[2:], PREVIOUS, 10, CLEAR))
         gapped = ROWS[:2] + ROWS[3:]
         self.assertEqual(len(rolling_plan(gapped, PREVIOUS, 10)["slots"]), 1)
+
+
+# Published Nord Pool LV quarter-hour prices (EUR/MWh), calendar days in Riga.
+NEW_LV = json.loads((Path(__file__).parent / "fixtures" /
+                     "lv-quarter-prices-2026-12-12--15.json").read_text())
+
+
+def december_curve(first, last=None):
+    start = datetime(2026, 12, first, tzinfo=RIGA)
+    return curve([p for day in range(first, (last or first) + 1) for p in NEW_LV[str(day)]], start)
+
+
+class WholeChargeReplayTest(unittest.TestCase):
+    def test_december_14_top_up_is_not_encoded_with_or_without_tomorrow(self):
+        now = datetime(2026, 12, 14, 13, 45, 50, tzinfo=RIGA)
+        previous = {"charge": ["00:00", "00:00"], "discharge": ["15:45", "16:00"],
+                    "period2": {"enabled": True, "charge": ["00:00", "00:00"],
+                                "discharge": ["16:45", "18:00"]}}
+        for last in (14, 15):
+            rows = december_curve(14, last)
+            with self.subTest(last=last):
+                plan = rolling_plan(rows, now, 89)
+                slot = plan["slots"][0]
+                self.assertEqual(datetime.fromisoformat(slot["start"]).astimezone(RIGA).hour, 14)
+                self.assertEqual(slot["action"], "HOLD")
+                schedule = rolling_schedule(rows, now, 89, previous)
+                windows = executable(schedule, now, now + 3 * QUARTER)
+                self.assertFalse(any(action == "charge" for action, _, _ in windows))
+
+    def test_real_winter_prices_keep_cheap_charging_and_pay_for_every_full_window(self):
+        for day, hour, minute, soc in ((12, 0, 0, 29), (13, 4, 30, 77), (14, 5, 0, 37)):
+            now = datetime(2026, 12, day, hour, minute, tzinfo=RIGA)
+            with self.subTest(day=day):
+                plan = rolling_plan(december_curve(day), now, soc)
+                charge = [s for s in plan["slots"] if s["action"] == "CHARGE"]
+                if day in (12, 14):
+                    self.assertTrue(charge)
+                else:
+                    self.assertFalse(charge)  # afternoon peaks already covered at 77%
+                for s in charge:
+                    self.assertAlmostEqual(s["charge_from_grid_kwh"], LIMITS.max_grid_charge_kw / 4)
+                    self.assertLessEqual(s["soc_end_percent"], BATTERY.max_soc_percent)
+                    self.assertLess(datetime.fromisoformat(s["start"]).astimezone(RIGA).hour, 8)
+
+    def test_grid_headroom_rounds_up_instead_of_granting_a_partial_charge(self):
+        now = datetime(2026, 12, 14, 13, 45, tzinfo=RIGA)
+        rows = curve([-300, 600], now + QUARTER)
+        boundary = BATTERY.max_soc_percent - 15
+        allowed = rolling_plan(rows, now, boundary)["slots"][0]
+        self.assertEqual(allowed["action"], "CHARGE")
+        self.assertAlmostEqual(allowed["charge_from_grid_kwh"], 1.625)
+        self.assertEqual(allowed["soc_end_percent"], BATTERY.max_soc_percent)
+        self.assertEqual(rolling_plan(rows, now, boundary + 1)["slots"][0]["action"], "HOLD")
