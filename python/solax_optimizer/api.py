@@ -13,6 +13,7 @@ from .rolling import rolling_schedule
 from .periods import RIGA_WINTER_IMPORT
 from .simplex import optimize as optimize_simplex
 from .service import PriceStore
+from .tournament import plan as tournament_plan
 
 
 class PriceInput(BaseModel):
@@ -110,6 +111,19 @@ class SimplexSlotInput(BaseModel):
 class SimplexPlanInput(BaseModel):
     battery: SimplexBatteryInput
     slots: list[SimplexSlotInput] = Field(min_items=1, max_items=576)
+
+
+
+class TournamentBatteryInput(SimplexBatteryInput):
+    switch_eur: float = Field(.04, ge=0, le=10)
+    max_windows: int = Field(2, ge=1, le=2)
+
+
+class TournamentPlanInput(SimplexPlanInput):
+    battery: TournamentBatteryInput
+    slots: list[SimplexSlotInput] = Field(min_items=1, max_items=192)
+    initial_mode: str = "HOLD"
+    locked_modes: list[str] = Field(default_factory=list, max_items=96)
 
 
 def allowed_report_users():
@@ -215,9 +229,7 @@ def create_app(path: Path = Path("state/prices.json")):
                 "soc": request.soc, "schedule_riga": windows,
                 "price_source": {k: v for k, v in meta.items() if k != "prices"}}
 
-    @app.post("/v1/plan/simplex")
-    def simplex(request: SimplexPlanInput):
-        """Estimate costs from supplied load without changing the inverter or its schedule."""
+    def read_slot_rows(request):
         rows = []
         previous_end = None
         explicit = request.slots[0].import_eur_kwh is not None
@@ -248,6 +260,12 @@ def create_app(path: Path = Path("state/prices.json")):
             previous_end = end
         if previous_end - request.slots[0].start.astimezone(UTC) > timedelta(hours=48):
             raise HTTPException(422, "At most 48 hours")
+        return rows, explicit
+
+    @app.post("/v1/plan/simplex")
+    def simplex(request: SimplexPlanInput):
+        """Estimate costs from supplied load without changing the inverter or its schedule."""
+        rows, explicit = read_slot_rows(request)
         try:
             result = optimize_simplex(rows, request.battery.dict())
         except ValueError as exc:
@@ -256,6 +274,32 @@ def create_app(path: Path = Path("state/prices.json")):
                 "price_source": "request" if explicit else "gordpool_snapshot",
                 "assumptions": ["Load supplied by the caller", "No discharge to grid",
                                 "SolaX rolling register limits are not modeled"], **result}
+
+    def experiment(kind: str, request: TournamentPlanInput):
+        rows, explicit = read_slot_rows(request)
+        try:
+            if not all(s.start.minute % 15 == 0 and s.minutes == 15 for s in request.slots):
+                raise ValueError("Experimental planners require whole 15-minute slots")
+            result = tournament_plan(kind, rows, request.battery.dict(),
+                                     request.locked_modes, request.initial_mode)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"price_source": "request" if explicit else "gordpool_snapshot", **result}
+
+    @app.post("/v1/plan/milp")
+    def milp(request: TournamentPlanInput):
+        """Experimental timer-aware mixed-integer schedule. Does not write to SolaX."""
+        return experiment("milp", request)
+
+    @app.post("/v1/plan/dynamic")
+    def dynamic(request: TournamentPlanInput):
+        """Experimental timer-aware dynamic program. Does not write to SolaX."""
+        return experiment("dynamic", request)
+
+    @app.post("/v1/plan/valleys")
+    def valleys(request: TournamentPlanInput):
+        """Experimental contiguous valley/peak schedule. Does not write to SolaX."""
+        return experiment("valleys", request)
 
     return app
 
