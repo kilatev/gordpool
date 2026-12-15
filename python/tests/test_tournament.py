@@ -68,3 +68,28 @@ def test_replay_calls_all_five_api_paths(tmp_path):
                          [datetime.fromisoformat(r["start"]) for r in rows], 1, len(rows), CFG)
     assert set(result) == set(METHODS)
     assert all(r["start_soc_pct"] == 25. and r["api_errors"] == 0 for r in result.values())
+
+
+def test_continuous_replay_keeps_inventory_and_schedule_across_boundary(tmp_path):
+    from solax_optimizer.tournament_replay import compare_day, METHODS
+
+    rows = profile(15)
+    boundary = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)  # 17:00 Riga
+    times = [boundary + timedelta(minutes=15*(i-7)) for i in range(len(rows))]
+    for r, t in zip(rows, times, strict=True):
+        r.update(start=t.isoformat(), spot_eur_mwh=(r["import_eur_kwh"]/1.21 - .03962)/.995*1000)
+    rows[1]["soc"] = 25.
+    rows[7]["soc"] = 99.  # production's SOC must not reset any of the simulated batteries
+    client = TestClient(create_app(tmp_path/"prices.json"))
+    uninterrupted, split = {}, {}
+    total = compare_day(client, rows, times, 1, len(rows), CFG, uninterrupted)
+    before = compare_day(client, rows, times, 1, 7, CFG, split)
+    after = compare_day(client, rows, times, 7, len(rows), CFG, split)
+    for name in METHODS:
+        assert after[name]["start_soc_pct"] == before[name]["soc"]
+        assert after[name]["start_soc_pct"] != 99.
+        assert before[name]["raw_cost_eur"]+after[name]["raw_cost_eur"] == pytest.approx(total[name]["raw_cost_eur"])
+        assert after[name]["soc"] == pytest.approx(total[name]["soc"])
+    assert split == uninterrupted
+    with pytest.raises(ValueError, match="checkpoint does not meet"):
+        compare_day(client, rows, times, 8, len(rows), CFG, split)

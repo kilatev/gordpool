@@ -54,3 +54,23 @@ at three common replacement values (EUR/kWh stored). This is an accounting adjus
 not a claim that final SOC was physically identical. A winner should be stable across these
 values, across days, and sensitive to API failures or time-limited solve quality. No raw or
 chart-derived home telemetry is checked into this repository.
+
+### Continuous multi-day comparison
+
+The default daily-reset mode answers an isolated day question: each day's methods start at
+that day's measured SOC. Do not use the sum of those daily results to rank long-run control.
+For the longitudinal experiment, enable `--state-out ending.json`. This starts a new
+block at one shared measured SOC. Subsequent contiguous days in the same invocation carry
+each method's own SOC, most recent mode, pending action, and (rolling) saved registers.
+In a separate invocation, continue with `--state-in ending-previous.json --state-out ending.json`.
+This requires a matching boundary and identical settings. Missing full telemetry breaks
+the continuous block unless filled before replay proceeds; start any later block explicitly
+and label the break. Include today's published price curve beyond the last measured quarter,
+when available, as contiguous trailing objects `{"start": "...", "spot_eur_mwh": 123.0,
+"price_only": true}`. They inform forecasts but cannot be scored as measured intervals.
+
+For each continuous block, sum each method's raw cost and then add the common terminal
+inventory adjustment at the plotted point (block starting minus current ending stored kWh
+times the same replacement rate for everyone). Report cumulative modeled € difference
+against rolling; negative means cheaper. Do not splice a reset series or a period with
+missing points into a line purporting to run uninterrupted.
