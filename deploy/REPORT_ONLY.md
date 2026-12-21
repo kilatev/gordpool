@@ -7,7 +7,6 @@
 - `api`: Python/FastAPI, слушает только `127.0.0.1:8080` в общем сетевом пространстве с Tailscale.
 - `scheduler`: Rocketry обновляет цены. `SOLAX_CONTROL_ENABLED=0`; ни SOC, ни настройки SolaX не читаются и не записываются.
 - `tailscale`: отдельный узел `solax-report`, userspace networking без privileged, NET_ADMIN и /dev/net/tun. Serve предоставляет HTTPS только внутри tailnet; Funnel выключен.
-- `init-volumes`: один раз выставляет владельцев и права каталогов, затем завершается.
 
 В Compose **нет опубликованных портов**. Для API не задавать публичный домен/роут Coolify. CDP 9222 не запускается и не публикуется. Chromium на этом этапе не нужен и в Python-образ не устанавливается.
 
@@ -56,9 +55,8 @@ API дополнительно проверяет `Tailscale-User-Login`, кот
 | --- | --- | --- |
 | `report-state` | API + scheduler, uid/gid 10001, каталог 0700 | Цены, журнал, lock |
 | `tailscale-state` | Только Tailscale, root, каталог 0700 | Identity узла и сертификаты |
-| `chromium-profile` | Только initializer, uid/gid 10001, каталог 0700 | Отдельный приватный том, зарезервированный для второго этапа |
 
-API и scheduler не монтируют Chromium profile. В нём пока нет сессии; браузер не запускается. Не удалять persistent volumes при обновлении ресурса. Не публиковать backups профиля/identity. Начальная подготовка меняет владельца корня тома, но не мигрирует рекурсивно старые файлы другого владельца.
+Образ создаёт `state` с владельцем uid/gid 10001 и правами 0700; Docker переносит эти права в новый пустой named volume при первом mount. API и scheduler используют этот том. Tailscale хранит identity в собственном root-owned томе. Chromium profile не создаётся и браузер не запускается. Не удалять persistent volumes при обновлении ресурса. Не публиковать backups identity.
 
 ## Проверки после будущей установки
 

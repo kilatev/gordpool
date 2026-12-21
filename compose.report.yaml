@@ -11,20 +11,6 @@ x-report: &report
     - ALL
 
 services:
-  init-volumes:
-    <<: *report
-    command: [init-volumes]
-    user: "0:0"
-    restart: "no"
-    network_mode: none
-    cap_add: [CHOWN, FOWNER]
-    healthcheck:
-      disable: true
-    volumes:
-      - report-state:/app/state
-      - chromium-profile:/var/lib/solax/chromium
-      - tailscale-state:/var/lib/tailscale
-
   tailscale:
     image: tailscale/tailscale:v1.106.4
     hostname: ${TAILSCALE_HOSTNAME:-solax-report}
@@ -42,9 +28,6 @@ services:
     volumes:
       - tailscale-state:/var/lib/tailscale
       - ./deploy/tailscale:/config:ro
-    depends_on:
-      init-volumes:
-        condition: service_completed_successfully
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -65,8 +48,6 @@ services:
     volumes:
       - report-state:/app/state
     depends_on:
-      init-volumes:
-        condition: service_completed_successfully
       tailscale:
         condition: service_healthy
 
@@ -77,13 +58,9 @@ services:
       SOLAX_CONTROL_ENABLED: "0"
     volumes:
       - report-state:/app/state
-    depends_on:
-      init-volumes:
-        condition: service_completed_successfully
     healthcheck:
       disable: true
 
 volumes:
   report-state:
-  chromium-profile:
   tailscale-state:

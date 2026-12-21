@@ -12,7 +12,7 @@ from solax_optimizer.report_runtime import main
 
 class RuntimeTests(unittest.TestCase):
     def test_control_cannot_be_enabled_in_report_container(self):
-        for mode in ("api", "scheduler", "init-volumes"):
+        for mode in ("api", "scheduler"):
             with patch.dict(os.environ, {"SOLAX_CONTROL_ENABLED": "1"}), self.assertRaises(SystemExit):
                 main([mode])
 

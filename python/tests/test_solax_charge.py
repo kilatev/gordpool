@@ -9,52 +9,70 @@ from solax_optimizer import solax_charge as charge
 
 
 class ChargeTests(unittest.TestCase):
-    def test_second_period_stages_disabled_and_enables_last(self):
+    def test_second_period_requires_saved_enable_before_editing(self):
         for initially_enabled, target in ((True, ("12:00", "13:00", "18:00", "19:00")),
                                           (False, ("12:00", "13:00", "18:00", "19:00")),
                                           (True, ("00:00",)*4)):
-            state = {label: "01:00" for label in charge.SECOND_LABELS}
-            state["enabled"] = initially_enabled
-            events = []
-            def row(_page, label):
-                result = MagicMock()
-                result.get_by_role.return_value.input_value.side_effect = lambda: state[label]
-                return result
-            def function(_page, _serial, enabled):
-                state["enabled"] = enabled
-                events.append(("Function", enabled))
-            def write(_page, label, value):
-                self.assertFalse(state["enabled"])
-                state[label] = value
-                events.append((label, value))
-                return True
-            with patch.object(charge, "open_period"), patch.object(charge, "field", side_effect=row), \
-                    patch.object(charge, "second_period_enabled", side_effect=lambda p: state["enabled"]), \
-                    patch.object(charge, "select_second_function"), \
-                    patch.object(charge, "save_second_function", side_effect=function), \
-                    patch.object(charge, "set_time", side_effect=write):
-                charge.apply_second_period(MagicMock(), "test-sn", target)
-                self.assertEqual(state["enabled"], target != ("00:00",)*4)
-                self.assertEqual(tuple(state[k] for k in charge.SECOND_LABELS), target)
-                if initially_enabled:
-                    self.assertEqual(events[0], ("Function", False))
-                if state["enabled"]:
-                    self.assertEqual(events[-1], ("Function", True))
-                events.clear()
-                charge.apply_second_period(MagicMock(), "test-sn", target)
-                self.assertEqual(events, [])  # Idempotent when everything persisted.
+            with self.subTest(initially_enabled=initially_enabled, target=target):
+                state = dict(zip(charge.SECOND_LABELS, ("01:00",)*4))
+                state["enabled"] = initially_enabled
+                events = []
 
-    def test_second_period_failure_never_enables(self):
-        with patch.object(charge, "open_period"), patch.object(charge, "field") as field, \
-                patch.object(charge, "second_period_values", return_value=("01:00",)*4), \
+                def row(_page, label):
+                    def textbox(_role, include_hidden=False):
+                        if not include_hidden:
+                            self.assertTrue(state["enabled"], "time field is hidden")
+                        return MagicMock(input_value=lambda: state[label])
+                    return MagicMock(get_by_role=textbox)
+
+                def function(_page, _serial, enabled):
+                    state["enabled"] = enabled
+                    events.append(("Function", enabled))
+
+                def write(_page, label, value):
+                    self.assertTrue(state["enabled"])
+                    state[label] = value
+                    events.append((label, value))
+                    return True
+
+                with patch.object(charge, "open_period"), patch.object(charge, "field", side_effect=row), \
+                        patch.object(charge, "second_period_enabled", side_effect=lambda p: state["enabled"]), \
+                        patch.object(charge, "save_second_function", side_effect=function), \
+                        patch.object(charge, "set_time", side_effect=write):
+                    charge.apply_second_period(MagicMock(), "test-sn", target)
+                    wanted_enabled = target != ("00:00",)*4
+                    expected = list(zip(charge.SECOND_LABELS, target))
+                    if not initially_enabled:
+                        expected.insert(0, ("Function", True))
+                    if not wanted_enabled:
+                        expected.append(("Function", False))
+                    self.assertEqual(events, expected)
+                    self.assertEqual(state["enabled"], wanted_enabled)
+                    events.clear()
+                    charge.apply_second_period(MagicMock(), "test-sn", target)
+                    self.assertEqual(events, [])
+
+    def test_second_period_does_not_edit_times_if_enable_save_fails(self):
+        with patch.object(charge, "open_period"), \
+                patch.object(charge, "second_period_values", return_value=("00:00",)*4), \
                 patch.object(charge, "second_period_enabled", return_value=False), \
-                patch.object(charge, "select_second_function"), \
-                patch.object(charge, "save_second_function") as function, \
-                patch.object(charge, "set_time", side_effect=RuntimeError("rejected")):
-            field.return_value.get_by_role.return_value.input_value.return_value = "01:00"
-            with self.assertRaises(RuntimeError):
-                charge.apply_second_period(MagicMock(), "test-sn", ("12:00", "13:00", "00:00", "00:00"))
-            function.assert_not_called()
+                patch.object(charge, "save_second_function", side_effect=RuntimeError("Enable failed")) as save, \
+                patch.object(charge, "set_time") as write:
+            page = MagicMock()
+            with self.assertRaisesRegex(RuntimeError, "Enable failed"):
+                charge.apply_second_period(page, "test-sn", ("12:00", "13:00", "00:00", "00:00"))
+            save.assert_called_once_with(page, "test-sn", True)
+            write.assert_not_called()
+
+    def test_clearing_already_disabled_period_does_not_activate_old_times(self):
+        with patch.object(charge, "open_period"), \
+                patch.object(charge, "second_period_values", return_value=("01:00", "02:00", "00:00", "00:00")), \
+                patch.object(charge, "second_period_enabled", return_value=False), \
+                patch.object(charge, "save_second_function") as save, patch.object(charge, "set_time") as write:
+            with self.assertRaisesRegex(RuntimeError, "without activating"):
+                charge.apply_second_period(MagicMock(), "test-sn", ("00:00",)*4)
+            save.assert_not_called()
+            write.assert_not_called()
 
     def test_environment_credentials_do_not_access_pass(self):
         page = MagicMock()

@@ -12,9 +12,9 @@ RUN uv sync --frozen --no-dev --no-editable
 FROM python:3.12-slim-bookworm
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --create-home app \
-    && mkdir -p /app/state /var/lib/solax/chromium /var/lib/tailscale \
-    && chown -R app:app /app /var/lib/solax \
-    && chmod 700 /app/state /var/lib/solax/chromium
+    && mkdir -p /app/state \
+    && chown -R app:app /app \
+    && chmod 700 /app/state
 COPY --from=build /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 SOLAX_CONTROL_ENABLED=0
 WORKDIR /app

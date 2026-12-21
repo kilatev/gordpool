@@ -20,13 +20,15 @@ class ReportComposeTests(unittest.TestCase):
             self.assertFalse(service.get("ports"), name)
             self.assertFalse(service.get("privileged"), name)
             self.assertFalse(service.get("devices"), name)
+            self.assertFalse(service.get("cap_add"), name)
+            self.assertNotEqual(service.get("user"), "0:0", name)
+        self.assertNotIn("init-volumes", services)
         self.assertEqual(services["api"]["network_mode"], "service:tailscale")
         for name in ("api", "scheduler"):
             env = services[name]["environment"]
             self.assertEqual(env["SOLAX_CONTROL_ENABLED"], "0")
             self.assertFalse(set(env) & {"SOLAX_USERNAME", "SOLAX_PASSWORD", "SOLAX_CDP_URL", "TS_AUTHKEY"})
             self.assertEqual({v["target"] for v in services[name]["volumes"]}, {"/app/state"})
-        self.assertIn("/var/lib/solax/chromium", {v["target"] for v in services["init-volumes"]["volumes"]})
         self.assertEqual(services["tailscale"]["environment"]["TS_USERSPACE"], "true")
         serve = json.loads((root/"deploy/tailscale/serve.json").read_text())
         self.assertTrue(all(value is False for value in serve["AllowFunnel"].values()))
