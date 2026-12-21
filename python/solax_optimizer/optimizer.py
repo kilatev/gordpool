@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from math import ceil, floor, isfinite, sqrt
 from statistics import median
 
-from .periods import PeriodLimits, choose_moves
+from .periods import PeriodLimits, choose_moves, rolling_charge_kwh
 
 UTC = timezone.utc
 QUARTER = timedelta(minutes=15)
@@ -149,8 +149,13 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
     slots, level, used = [], start, 0
     purchase_cost = avoided_cost = wear = imported = delivered = discharged = 0.0
     for p, d in zip(future, path):
+        hours = (p.end - p.start).total_seconds() / 3600
         energy = d * step
-        ac = energy / eta if d > 0 else energy * eta
+        if d > 0 and limits is not None and limits.rolling:
+            ac = rolling_charge_kwh(b, limits, hours)
+            energy = ac * eta
+        else:
+            ac = energy / eta if d > 0 else energy * eta
         action = "CHARGE" if d > 0 else "DISCHARGE" if d < 0 else "HOLD"
         buy, use = max(ac, 0), max(-ac, 0)
         purchase_cost += buy * import_rate(p)
@@ -160,7 +165,7 @@ def optimize(prices: list[Price], battery: Battery, now: datetime,
         delivered += use
         discharged += max(-energy, 0)
         slots.append(dict(start=p.start.isoformat(), end=p.end.isoformat(), price_eur_mwh=p.eur_mwh,
-                          action=action, power_battery_kw=energy / ((p.end-p.start).total_seconds()/3600),
+                          action=action, power_battery_kw=energy / hours,
                           charge_from_grid_kwh=buy, potential_use_kwh=use,
                           soc_start_percent=level, soc_end_percent=level+d))
         level += d

@@ -13,7 +13,7 @@ from solax_optimizer.rolling import rolling_schedule
 from tests.test_e2e import source_transport
 from tests.test_optimizer import T, curve
 from tests.test_prices import payload
-from tests.test_rolling import CLEAR, DAY, ROWS
+from tests.test_rolling import CLEAR, DAY, ROWS, december_curve
 
 
 class PeriodApiTests(unittest.IsolatedAsyncioTestCase):
@@ -85,7 +85,7 @@ class PeriodApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_rolling_api_matches_controller_on_published_prices(self):
         rows = [dict(start=p.start.isoformat(), end=p.end.isoformat(), eur_mwh=p.eur_mwh)
                 for p in ROWS]
-        previous = {**CLEAR, "charge": ["01:30", "02:00"]}
+        previous = {**CLEAR, "charge": ["01:45", "02:00"]}
         self.path.write_text(json.dumps({"fetched_at": DAY.isoformat(), "prices": rows,
                                          "warnings": []}))
         request = {"now": DAY.isoformat(), "soc": 10, "live_riga": previous}
@@ -93,11 +93,21 @@ class PeriodApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         data = response.json()
         self.assertEqual(data["schedule_riga"], rolling_schedule(ROWS, DAY, 10, previous))
-        self.assertEqual(data["schedule_riga"]["charge"], ["01:30", "02:00"])
-        self.assertEqual(data["schedule_riga"]["period2"]["charge"], ["00:15", "01:00"])
+        self.assertEqual(data["schedule_riga"]["charge"], ["01:45", "02:00"])
+        self.assertEqual(data["schedule_riga"]["period2"]["charge"], ["00:15", "00:45"])
         self.assertFalse(data["executable"])
 
         response = await self.client.post("/v1/plan/rolling", json={**request, "prices": rows[8:]})
         self.assertEqual(response.status_code, 409, response.text)
         response = await self.client.post("/v1/plan/rolling", json={**request, "now": "2026-12-11T00:00"})
         self.assertEqual(response.status_code, 422, response.text)
+
+
+    async def test_real_89_percent_incident_does_not_issue_a_daytime_charge(self):
+        now = datetime.fromisoformat("2026-12-14T13:45:50+02:00")
+        rows = [dict(start=p.start.isoformat(), end=p.end.isoformat(), eur_mwh=p.eur_mwh)
+                for p in december_curve(14)]
+        r = await self.client.post("/v1/plan/rolling",
+            json={"now": now.isoformat(), "soc": 89, "live_riga": CLEAR, "prices": rows})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["schedule_riga"]["charge"], CLEAR["charge"])

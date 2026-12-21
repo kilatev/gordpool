@@ -9,7 +9,10 @@ from .solax_control import _scheduled_windows
 
 WRITE_LEAD = timedelta(minutes=5)
 EMPTY = ("00:00", "00:00")
-LIMITS = PeriodLimits(horizon_hours=48, import_tariff=RIGA_WINTER_IMPORT, rolling=True)
+# Observed SolaX input is up to about 6.5 kW over a charge slot.
+LIMITS = PeriodLimits(horizon_hours=48, max_grid_charge_kw=6.5,
+                      import_tariff=RIGA_WINTER_IMPORT, rolling=True)
+BATTERY = Battery(max_charge_kw=LIMITS.max_grid_charge_kw)
 
 
 def rolling_plan(rows, now, soc):
@@ -25,7 +28,7 @@ def rolling_plan(rows, now, soc):
         contiguous.append(slot)
     # Validate granularity even though we deliberately stop at the first gap.
     prices = validate_prices(contiguous)
-    battery = replace(Battery(), initial_soc_percent=soc, stored_energy_value_eur_kwh=0)
+    battery = replace(BATTERY, initial_soc_percent=soc, stored_energy_value_eur_kwh=0)
     return optimize_periods(prices, battery, prices[0].start, LIMITS)
 
 
