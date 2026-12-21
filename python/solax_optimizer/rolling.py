@@ -15,7 +15,7 @@ LIMITS = PeriodLimits(horizon_hours=48, max_grid_charge_kw=6.5,
 BATTERY = Battery(max_charge_kw=LIMITS.max_grid_charge_kw)
 
 
-def rolling_plan(rows, now, soc):
+def published_slots(rows, now):
     """Use only the contiguous published curve starting at the first writable slot."""
     earliest = utc(now) + WRITE_LEAD
     slots = sorted((p for p in rows if utc(p.start) > earliest), key=lambda p: utc(p.start))
@@ -27,14 +27,20 @@ def rolling_plan(rows, now, soc):
             break
         contiguous.append(slot)
     # Validate granularity even though we deliberately stop at the first gap.
-    prices = validate_prices(contiguous)
+    return validate_prices(contiguous)
+
+
+def rolling_plan(rows, now, soc):
+    prices = published_slots(rows, now)
+    if not prices:
+        return None
     battery = replace(BATTERY, initial_soc_percent=soc, stored_energy_value_eur_kwh=0)
     return optimize_periods(prices, battery, prices[0].start, LIMITS)
 
 
-def rolling_schedule(rows, now, soc, live_riga, timezone="Europe/Riga"):
+def rolling_schedule(rows, now, soc, live_riga, timezone="Europe/Riga", *, planner=rolling_plan):
     """Build two register pairs per action; keep unchanged pairs in place."""
-    plan = rolling_plan(rows, now, soc)
+    plan = planner(rows, now, soc)
     if plan is None:
         return None
     now = utc(now)
