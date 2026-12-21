@@ -1,7 +1,7 @@
 """Pure constrained planning. No browser, credentials or equipment access."""
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from math import floor, isfinite
+from math import ceil, floor, isfinite
 
 
 def prefer(candidate, incumbent):
@@ -57,8 +57,9 @@ class PeriodLimits:
         dip = self.import_tariff.discharge_bridge_dip_eur_kwh if self.import_tariff else None
         if dip is not None and (not isfinite(dip) or dip <= 0):
             raise ValueError("Discharge bridge dip must be positive and finite")
-        if not isfinite(self.max_grid_charge_kw) or not 0 <= self.max_grid_charge_kw <= 6:
-            raise ValueError("Grid charge power must be in [0, 6] kW")
+        charge_max = 6.5 if self.rolling else 6
+        if not isfinite(self.max_grid_charge_kw) or not 0 <= self.max_grid_charge_kw <= charge_max:
+            raise ValueError(f"Grid charge power must be in [0, {charge_max:g}] kW")
 
 
 def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
@@ -73,7 +74,7 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
     charge_power = min(battery.max_charge_kw, limits.max_grid_charge_kw * eta)
     if limits.rolling:
         return choose_permission_moves(prices, battery, start, lo, hi, terminal, cap,
-                                       limits.import_tariff, charge_power)
+                                       limits)
     # Each discharge window can traverse the SOC range only once.
     if cap is not None and cap >= limits.max_discharge_windows * (hi - lo):
         cap = None
@@ -161,29 +162,37 @@ def choose_moves(prices, battery, start, lo, hi, terminal, cap, limits):
     return _reconstruct_moves(state, parents)
 
 
-def choose_permission_moves(prices, battery, start, lo, hi, terminal, cap, tariff, charge_power):
-    """Plan full slot permissions; the register limit applies only at encoding."""
+def rolling_charge_kwh(battery, limits, hours):
+    """Grid energy reserved for an entire enabled SolaX interval."""
+    return min(limits.max_grid_charge_kw,
+               battery.max_charge_kw / battery.round_trip_efficiency ** .5) * hours
+
+
+def choose_permission_moves(prices, battery, start, lo, hi, terminal, cap, limits):
+    """Plan full slot permissions; never assume a register can stop charging at the software SOC ceiling."""
     step = battery.capacity_kwh / 100
     eta = battery.round_trip_efficiency ** .5
     initial = (start, 0, 0)
     costs, parents = {initial: (0.0, 0, 0)}, []
     for price in prices:
         hours = (price.end - price.start).total_seconds() / 3600
-        up = floor(charge_power * hours / step + 1e-9)
+        charge_energy = rolling_charge_kwh(battery, limits, hours) * eta
+        # Round headroom upward: the integer SOC grid must not hide a partial slot.
+        up = ceil(charge_energy / step - 1e-9)
         down = floor(battery.max_discharge_kw * hours / step + 1e-9)
-        charge, discharge = self_consumption_rates(price.eur_mwh, tariff, eta,
+        charge, discharge = self_consumption_rates(price.eur_mwh, limits.import_tariff, eta,
                                                    battery.degradation_eur_kwh)
         current, previous = {}, {}
         for state, value in costs.items():
             level, used, action = state
-            for move in dict.fromkeys((0, max(0, min(up, hi - level)),
+            for move in dict.fromkeys((0, up if level + up <= hi else 0,
                                        -max(0, min(down, level - lo)))):
                 sign = (move > 0) - (move < 0)
                 next_used = used + max(0, -move) if cap is not None else 0
                 if cap is not None and next_used > cap:
                     continue
                 key = (level + move, next_used, sign)
-                candidate = (value[0] + move * step * (charge if move > 0 else discharge),
+                candidate = (value[0] + (charge_energy * charge if move > 0 else move * step * discharge),
                              value[1] + abs(move), value[2] + (sign != 0 and sign != action))
                 if key not in current or prefer(candidate, current[key]):
                     current[key], previous[key] = candidate, state

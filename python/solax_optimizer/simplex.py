@@ -5,21 +5,21 @@ from scipy.optimize import linprog
 from scipy.sparse import lil_matrix
 
 
-def optimize(slots, cfg):
-    """Minimize grid purchases plus wear, with fixed initial and final stored kWh."""
+def optimize(slots, cfg, *, charge_enabled=None, soc_floor=None, terminal_value=0.):
+    """Minimize grid purchases plus wear, optionally valuing final stored kWh."""
     cap, low, high, start, end, charge_kw, discharge_kw, efficiency, wear = (
-        float(cfg[k]) for k in ("capacity_kwh", "min_pct", "max_pct", "start_pct", "end_pct",
+        (None if cfg[k] is None and k == "end_pct" else float(cfg[k])) for k in ("capacity_kwh", "min_pct", "max_pct", "start_pct", "end_pct",
                               "charge_kw", "discharge_kw", "round_trip_efficiency", "wear_eur_kwh")
     )
-    if not all(map(isfinite, (cap, low, high, start, end, charge_kw, discharge_kw, efficiency, wear))):
+    if not all(map(isfinite, (cap, low, high, start, charge_kw, discharge_kw, efficiency, wear, terminal_value))):
         raise ValueError("Non-finite battery setting")
-    if not (cap > 0 and 0 <= low < high <= 100 and low <= start <= high and low <= end <= high
+    if not (cap > 0 and 0 <= low < high <= 100 and low <= start <= high and (end is None or low <= end <= high)
             and min(charge_kw, discharge_kw, wear) >= 0 and 0 < efficiency <= 1):
         raise ValueError("Invalid battery settings")
     if not slots:
         raise ValueError("No intervals")
     eta = sqrt(efficiency)
-    lo, hi, initial, final = (cap * p / 100 for p in (low, high, start, end))
+    lo, hi, initial, final = (cap * p / 100 for p in (low, high, start, end if end is not None else low))
     n = len(slots)
     # Per interval: grid charge, surplus PV charge, discharge to load (AC),
     # and end-of-slot battery energy (DC). No discharge to the grid.
@@ -39,11 +39,14 @@ def optimize(slots, cfg):
             carry[i, k-1] = -1
         charge_cap[i, k:k+2] = [1, 1]
         max_charge.append(charge_kw * dt)
-        bounds.extend([(0, charge_kw*dt), (0, min(surplus, charge_kw*dt)),
+        grid_cap = charge_kw*dt if charge_enabled is None or charge_enabled[i] else 0
+        floor = max(lo, cap * (soc_floor or {}).get(i, 0) / 100)
+        state_bounds = (floor, hi) if i < n-1 or end is None else (final, final)
+        bounds.extend([(0, grid_cap), (0, min(surplus, charge_kw*dt)),
                        (0, min(net_load, discharge_kw*dt)),
-                       (final, final) if i == n-1 else (lo, hi)])
+                       state_bounds])
         # A tiny tie-break discourages zero-price energy loops.
-        objective.extend([price + 1e-8, 1e-8, wear - price + 1e-8, 0])
+        objective.extend([price + 1e-8, 1e-8, wear - price + 1e-8, -terminal_value if i == n-1 else 0])
         baseline += net_load * price
     lp = linprog(objective, A_eq=carry.tocsr(), b_eq=rhs, A_ub=charge_cap.tocsr(),
                  b_ub=max_charge, bounds=bounds, method="highs-ds")
