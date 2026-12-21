@@ -9,3 +9,9 @@ state/
 *.egg-info/
 .pytest_cache/
 coverage.xml
+simplex_load_profile.json
+prices.json
+continuous-state.json
+continuous-sample.json
+pilot-state.json
+inverter.env
