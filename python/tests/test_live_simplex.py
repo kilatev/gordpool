@@ -34,3 +34,26 @@ def test_live_simplex_uses_contiguous_cheap_refill(tmp_path, monkeypatch):
     assert 50 < sample['cheap_refill']['target_percent'] < 100
     flat = rolling_schedule(prices([129]*60),NOW,30,REGISTERS,planner=simplex_plan)
     assert flat and flat["charge"]==EMPTY["charge"] and flat["period2"]["charge"]==EMPTY["charge"], flat
+
+
+def test_morning_peak_not_lost_after_cheap_hours_expire(tmp_path, monkeypatch):
+    """Past published cheap prices must still inform the end-of-horizon value."""
+    profile = tmp_path / "synthetic-profile.json"
+    profile.write_text(json.dumps({f"{h:02d}:{m:02d}": 0.6
+                                   for h in range(24) for m in range(0, 60, 15)}))
+    monkeypatch.setattr(simplex_live, "PROFILE", profile)
+    values = [100] * 32 + [200] * 64
+    values[34] = 250  # 08:30 peak
+    values[42] = 245  # 10:30 peak
+    data = [Price(NOW + i * Q, NOW + (i + 1) * Q, value)
+            for i, value in enumerate(values)]
+    old = {**EMPTY, "period2": {"enabled": True, **EMPTY,
+                                "discharge": ["08:30", "08:45"]}}
+    for hour, minute in [(7, 45), (8, 15)]:
+        now = NOW.replace(hour=hour, minute=minute, second=15)
+        result = rolling_schedule(data, now, 98., old, planner=simplex_plan)
+        assert result is not None
+        pairs = [result["discharge"]]
+        if result["period2"]["enabled"]:
+            pairs.append(result["period2"]["discharge"])
+        assert any(left <= "08:30" < "08:45" <= right for left, right in pairs), result

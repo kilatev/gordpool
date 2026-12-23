@@ -30,6 +30,13 @@ def simplex_plan(rows, now, soc, sample=None):
     # A cheap valley must justify recharging against a later expensive slot,
     # even after losses and wear; the lowest quarter is the initial cheap band.
     cutoff = sorted(rates)[(len(rates)-1)//4]
+    # Value the terminal stock against the full already-published curve, not
+    # only the shrinking writable horizon. Otherwise the end of cheap overnight
+    # hours artificially raises the opportunity cost of discharging at a peak.
+    day_start = now.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+    reference_rates = sorted(tariff.import_rate(p.eur_mwh) for p in rows
+                             if day_start <= p.start <= prices[-1].start)
+    reference_cutoff = max(0., reference_rates[(len(reference_rates)-1)//4]) if reference_rates else cutoff
     candidates = []
     for cheap, indexes in groupby(range(len(rates)), lambda i: enabled[i] and rates[i] <= cutoff):
         group = list(indexes)
@@ -56,7 +63,7 @@ def simplex_plan(rows, now, soc, sample=None):
                      max_pct=100., start_pct=soc, end_pct=None, charge_kw=CHARGE,
                      discharge_kw=DISCHARGE, round_trip_efficiency=RTE,
                      wear_eur_kwh=WEAR), charge_enabled=enabled, soc_floor=floors,
-                     terminal_value=cutoff/RTE**.5)
+                     terminal_value=reference_cutoff/RTE**.5)
     actions = ["CHARGE" if x["grid_charge_kwh"] > 1e-5 else
                "DISCHARGE" if x["discharge_to_home_kwh"] > 1e-5 else "HOLD"
                for x in result["slots"]]
