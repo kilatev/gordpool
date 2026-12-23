@@ -15,25 +15,46 @@ REGISTERS = {**EMPTY, "period2":{"enabled":False,**EMPTY}}
 def prices(values):
     return [Price(NOW+(i+1)*Q, NOW+(i+2)*Q,x) for i,x in enumerate(values)]
 
-def test_live_simplex_uses_contiguous_cheap_refill(tmp_path, monkeypatch):
+def test_live_simplex_fills_when_economic_without_forcing_every_cheap_slot(tmp_path, monkeypatch):
     profile = tmp_path / "synthetic-profile.json"
     profile.write_text(json.dumps({f"{h:02d}:{m:02d}": 0.6 for h in range(24) for m in range(0, 60, 15)}))
     monkeypatch.setattr(simplex_live, "PROFILE", profile)
-
-    for start, want in [(10.,100.),(77.,100.),(7.,100.)]:
-        data = prices([55]*10+[240]*18+[110]*12)
+    data = prices([55]*10+[240]*18+[110]*12)
+    for start in (10., 77., 7.):
         sample = {}
         fn = lambda p,n,s: simplex_plan(p,n,s,sample)
-        out = rolling_schedule(data,NOW,start,REGISTERS,planner=fn)
-        assert out and out["charge"] == ["00:15","02:45"], out
-        assert sample['cheap_refill']['target_percent']==want, sample
+        plan = fn(data, NOW, start)
+        assert sample['forecast_max_soc'] == 100., sample
+        charges = [w for w in plan['windows'] if w['action'] == 'CHARGE']
+        assert charges
+        if start == 77.:
+            hours = sum((datetime.fromisoformat(w['end']) - datetime.fromisoformat(w['start'])).total_seconds()/3600
+                        for w in charges)
+            assert hours < 2.5  # Do not keep charging after the economic need is satisfied.
+        assert rolling_schedule(data,NOW,start,REGISTERS,planner=fn)
 
-    sample={}
-    data=prices([55]*2+[240]*18)
-    assert rolling_schedule(data,NOW,50,REGISTERS,planner=lambda p,n,s: simplex_plan(p,n,s,sample))
-    assert 50 < sample['cheap_refill']['target_percent'] < 100
+    sample = {}
+    assert rolling_schedule(prices([55]*2+[240]*18),NOW,50,REGISTERS,
+                            planner=lambda p,n,s: simplex_plan(p,n,s,sample))
+    assert 50 < sample['forecast_max_soc'] < 100
     flat = rolling_schedule(prices([129]*60),NOW,30,REGISTERS,planner=simplex_plan)
     assert flat and flat["charge"]==EMPTY["charge"] and flat["period2"]["charge"]==EMPTY["charge"], flat
+
+
+def test_expensive_evening_discharge_can_refill_in_later_cheaper_valley(tmp_path, monkeypatch):
+    profile = tmp_path / "synthetic-profile.json"
+    profile.write_text(json.dumps({f"{h:02d}:{m:02d}": 0.6 for h in range(24) for m in range(0, 60, 15)}))
+    monkeypatch.setattr(simplex_live, "PROFILE", profile)
+    now = NOW.replace(hour=20, minute=15)
+    # Expensive evening, early refill opportunity, then a cheaper valley.
+    values = [180]*8+[140]*7+[70]*5+[200]*8+[50]*9+[240]*40
+    data = [Price(now+(i+1)*Q, now+(i+2)*Q, x) for i,x in enumerate(values)]
+    sample = {}
+    fn = lambda p,n,s: simplex_plan(p,n,s,sample)
+    out = rolling_schedule(data,now,55.,REGISTERS,planner=fn)
+    assert out and out['discharge'][0] == '20:30', out
+    assert out['discharge'][1] >= '22:30', out  # Previously stopped at 21:00.
+    assert sample['forecast_max_soc'] == 100., sample
 
 
 def test_morning_peak_not_lost_after_cheap_hours_expire(tmp_path, monkeypatch):

@@ -27,8 +27,6 @@ def simplex_plan(rows, now, soc, sample=None):
     for i in reversed(range(len(rates))):
         enabled[i] = rates[i]/RTE + WEAR + tariff.minimum_margin_eur_kwh < later_max
         later_max = max(later_max, rates[i])
-    # A cheap valley must justify recharging against a later expensive slot,
-    # even after losses and wear; the lowest quarter is the initial cheap band.
     cutoff = sorted(rates)[(len(rates)-1)//4]
     # Value the terminal stock against the full already-published curve, not
     # only the shrinking writable horizon. Otherwise the end of cheap overnight
@@ -37,25 +35,12 @@ def simplex_plan(rows, now, soc, sample=None):
     reference_rates = sorted(tariff.import_rate(p.eur_mwh) for p in rows
                              if day_start <= p.start <= prices[-1].start)
     reference_cutoff = max(0., reference_rates[(len(reference_rates)-1)//4]) if reference_rates else cutoff
-    candidates = []
-    for cheap, indexes in groupby(range(len(rates)), lambda i: enabled[i] and rates[i] <= cutoff):
-        group = list(indexes)
-        if cheap:
-            reachable = min(100., soc + len(group)*CHARGE*.25*RTE**.5/CAPACITY*100)
-            candidates.append((reachable, -group[-1], group))
-    floors, selected = {}, []
-    if candidates:
-        target, _, selected = max(candidates)
-        floors[selected[-1]] = target
-        if soc < 100:
-            for i in range(selected[0]):
-                enabled[i] = False
-        if soc < FLOOR <= target:
-            floors.update({i: FLOOR for i in range(selected[-1]+1, len(prices))})
-    # Until a below-reserve battery can be charged, allow holding but never discharge it.
-    load = [profile[p.start.astimezone(ZONE).strftime("%H:%M")] if soc >= FLOOR or
-            (selected and i > selected[-1] and target >= FLOOR) else 0.
-            for i,p in enumerate(prices)]
+    # Optimize all published cheap intervals and expensive intervals together.
+    # The physical reserve is a constraint; a full charge is not a deadline.
+    recovery = next((i for i, allowed in enumerate(enabled) if allowed), len(prices))
+    floors = {i: FLOOR for i in range(recovery, len(prices))} if soc < FLOOR else {}
+    load = [profile[p.start.astimezone(ZONE).strftime("%H:%M")] if soc >= FLOOR or i > recovery else 0.
+            for i, p in enumerate(prices)]
     slots = [dict(start=p.start.isoformat(), hours=.25, import_eur_kwh=rate,
                   net_load_kwh=use, pv_surplus_kwh=0.)
              for p,rate,use in zip(prices,rates,load,strict=True)]
@@ -67,19 +52,12 @@ def simplex_plan(rows, now, soc, sample=None):
     actions = ["CHARGE" if x["grid_charge_kwh"] > 1e-5 else
                "DISCHARGE" if x["discharge_to_home_kwh"] > 1e-5 else "HOLD"
                for x in result["slots"]]
-    if selected and soc < 100:
-        # Keep the cheap refill contiguous: charge permission stays on through
-        # the valley, so the real inverter can cover forecast/C-rate error.
-        for i in selected:
-            actions[i] = "CHARGE"
     windows = []
     for action, indexes in groupby(range(len(actions)), actions.__getitem__):
         group = list(indexes)
         if action != "HOLD":
             windows.append(dict(action=action, start=prices[group[0]].start.isoformat(),
                                 end=prices[group[-1]].end.isoformat()))
-    if sample is not None and selected:
-        sample["cheap_refill"] = {"start": prices[selected[0]].start.isoformat(),
-                                  "end": prices[selected[-1]].end.isoformat(),
-                                  "target_percent": round(target, 1)}
+    if sample is not None:
+        sample["forecast_max_soc"] = round(max([soc, *(x["end_soc_pct"] for x in result["slots"])]), 1)
     return {"windows": windows}
