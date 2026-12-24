@@ -34,7 +34,13 @@ def simplex_plan(rows, now, soc, sample=None):
     day_start = now.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
     reference_rates = sorted(tariff.import_rate(p.eur_mwh) for p in rows
                              if day_start <= p.start <= prices[-1].start)
-    reference_cutoff = max(0., reference_rates[(len(reference_rates)-1)//4]) if reference_rates else cutoff
+    # Estimate replacement cost from the cheapest published energy sufficient to
+    # refill the usable battery, instead of an arbitrary percentile.
+    refill_slots = CAPACITY * (100. - FLOOR) / 100. / (CHARGE * .25 * RTE**.5)
+    cheap = reference_rates or sorted(rates)
+    count = min(refill_slots, len(cheap))
+    whole = int(count)
+    reference_cutoff = max(0., (sum(cheap[:whole]) + (count-whole) * cheap[min(whole, len(cheap)-1)]) / count)
     # Optimize all published cheap intervals and expensive intervals together.
     # The physical reserve is a constraint; a full charge is not a deadline.
     recovery = next((i for i, allowed in enumerate(enabled) if allowed), len(prices))

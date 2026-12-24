@@ -78,3 +78,21 @@ def test_morning_peak_not_lost_after_cheap_hours_expire(tmp_path, monkeypatch):
         if result["period2"]["enabled"]:
             pairs.append(result["period2"]["discharge"])
         assert any(left <= "08:30" < "08:45" <= right for left, right in pairs), result
+
+
+def test_expensive_evening_does_not_hold_almost_full_stock_forever(tmp_path, monkeypatch):
+    profile = tmp_path / 'profile.json'
+    profile.write_text(json.dumps({f'{h:02d}:{m:02d}': .6 for h in range(24) for m in range(0,60,15)}))
+    monkeypatch.setattr(simplex_live, 'PROFILE', profile)
+    values = [130] * 192
+    values[24:34] = [50] * 10  # cheap published energy sufficient for refill
+    values[72:96] = [140] * 24
+    values[116:132] = [100] * 16
+    values[136:184] = [146] * 48
+    values[168] = 155
+    values[-8:] = [90] * 8
+    rows = [Price(NOW + i*Q, NOW + (i+1)*Q, x) for i,x in enumerate(values)]
+    plan = simplex_plan(rows, NOW.replace(hour=18,second=15), 95.)
+    duration = sum((datetime.fromisoformat(w['end']) - datetime.fromisoformat(w['start'])).total_seconds()/3600
+                   for w in plan['windows'] if w['action']=='DISCHARGE')
+    assert duration >= 3, plan
